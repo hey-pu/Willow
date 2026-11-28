@@ -16,6 +16,7 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::Value;
 
 use crate::adapters::util;
+use crate::adapters::ParseResult;
 use crate::types::UsageRecord;
 
 pub const AGENT: &str = "kimi";
@@ -157,6 +158,7 @@ fn status_update(value: &Value, fallback_ts: i64) -> Option<(i64, String, Tokens
 
 fn record(session_id: &str, ts: i64, model: &str, t: &Tokens, dedup_key: String) -> UsageRecord {
     UsageRecord {
+        request_count: 1,
         agent: AGENT.to_string(),
         project: "Kimi CLI".to_string(),
         session_id: session_id.to_string(),
@@ -179,7 +181,7 @@ fn record(session_id: &str, ts: i64, model: &str, t: &Tokens, dedup_key: String)
 /// `StatusUpdate` reports per step, so counting both shapes would bill a
 /// turn twice. Files without turn records keep the old `StatusUpdate`
 /// accounting (ccusage behavior).
-pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
+pub fn parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
     let session_id = session_from_path(path);
     let fallback_ts = util::mtime_ms(path);
     let mut turn_records = Vec::new();
@@ -215,12 +217,12 @@ pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
                 }
             }
         }
-    });
+    })?;
 
     if turn_records.is_empty() {
-        status_records
+        Ok(status_records)
     } else {
-        turn_records
+        Ok(turn_records)
     }
 }
 
@@ -247,7 +249,7 @@ mod tests {
             "sessions/group/session-a/wire.jsonl",
             &[r#"{"type":"metadata","protocol_version":"1.3"}"#, "not json", STATUS],
         );
-        let records = parse_file(&path);
+        let records = parse_file(&path).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].session_id, "session-a");
         assert_eq!(records[0].timestamp_ms, 1_770_983_427_123);
@@ -264,7 +266,7 @@ mod tests {
             "sessions/workspace/session-b/agents/agent-1/wire.jsonl",
             &[TURN, SESSION_TOTAL],
         );
-        let records = parse_file(&path);
+        let records = parse_file(&path).unwrap();
         assert_eq!(records.len(), 1, "session-scoped record must be skipped");
         assert_eq!(records[0].session_id, "session-b");
         assert_eq!(records[0].model, "kimi-for-coding");
@@ -282,7 +284,7 @@ mod tests {
             "sessions/workspace/session-c/agents/agent-1/wire.jsonl",
             &[STATUS, TURN],
         );
-        let records = parse_file(&path);
+        let records = parse_file(&path).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].input_tokens, 3064);
         let _ = std::fs::remove_dir_all(&root);

@@ -87,6 +87,22 @@ export interface SessionRow {
   models: string;
 }
 
+export type SessionCursor = Pick<SessionRow, "lastTs" | "agent" | "sessionId">;
+
+export interface SessionsPageQuery extends QueryParams {
+  search?: string;
+  agent?: string;
+  cursor?: SessionCursor;
+  limit?: number;
+}
+
+export interface SessionsPageData {
+  rows: SessionRow[];
+  total: number;
+  nextCursor: SessionCursor | null;
+  agents: string[];
+}
+
 export interface ProjectRow {
   project: string;
   cost: number;
@@ -169,6 +185,8 @@ export function isCostMode(v: unknown): v is CostMode {
  *  prior days). Calendar arithmetic keeps it on midnight across DST.
  *  Call it at fetch time: the bound moves every midnight. */
 export const api = {
+  getAutostart: () => call<boolean>("get_autostart"),
+  setAutostart: (enabled: boolean) => call<boolean>("set_autostart", { enabled }),
   getTokenUnit: () => call<TokenUnit>("get_token_unit"),
   setTokenUnit: (unit: TokenUnit) => call<void>("set_token_unit", { unit }),
   refreshData: () => call<ScanStats>("refresh_data"),
@@ -179,11 +197,15 @@ export const api = {
   getModels: (p: QueryParams) => call<ModelRow[]>("get_models", { ...p }),
   getSessions: (p: QueryParams & { limit?: number }) =>
     call<SessionRow[]>("get_sessions", { ...p }),
+  getSessionsPage: (p: SessionsPageQuery) =>
+    call<SessionsPageData>("get_sessions_page", { ...p }),
   getProjects: (p: QueryParams & { limit?: number }) =>
     call<ProjectRow[]>("get_projects", { ...p }),
   /** Without `agent`, every agent's blocks, most recent first. */
   getBlocks: (p: { sinceMs?: number; costMode?: CostMode; agent?: string }) =>
     call<Block[]>("get_blocks", { ...p }),
+  getActiveBlock: (costMode: CostMode) =>
+    call<Block | null>("get_active_block", { costMode }),
   getSources: () => call<SourceInfo[]>("get_sources"),
   getQoderCnRecording: () => call<boolean>("get_qoder_cn_recording"),
   setQoderCnRecording: (enabled: boolean) =>

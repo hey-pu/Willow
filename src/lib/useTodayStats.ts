@@ -6,7 +6,6 @@ import {
   type Block,
   type CostMode,
 } from "./api";
-import { blockLookbackSinceMs, pickActiveBlock } from "./blocks";
 import { useCostMode } from "./costMode";
 import { startOfMonth, startOfToday, useDayKey } from "./dates";
 
@@ -45,10 +44,10 @@ async function fetchTodayStats(
   // Bounds are computed per fetch, so a load after midnight is "today".
   const now = new Date();
   const today = startOfToday(now);
-  const [overview, monthOverview, blocks, hourlyRows] = await Promise.all([
+  const [overview, monthOverview, block, hourlyRows] = await Promise.all([
     api.getOverview({ sinceMs: today, costMode }),
     month ? api.getOverview({ sinceMs: startOfMonth(now), costMode }) : null,
-    activeBlock ? api.getBlocks({ sinceMs: blockLookbackSinceMs(now.getTime()), costMode }) : null,
+    activeBlock ? api.getActiveBlock(costMode) : null,
     hourly ? api.getHourly({ sinceMs: today, costMode }) : null,
   ]);
   let hourlyCost: number[] | null = null;
@@ -66,7 +65,7 @@ async function fetchTodayStats(
     byAgent: overview.byAgent,
     monthCost: monthOverview ? monthOverview.totals.cost : null,
     hourly: hourlyCost,
-    activeBlock: blocks ? pickActiveBlock(blocks) : null,
+    activeBlock: block,
   };
 }
 

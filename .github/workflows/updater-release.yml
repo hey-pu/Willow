@@ -31,9 +31,10 @@ jobs:
           if ($env:GITHUB_REF_NAME -ne "v$version" -or $tauriVersion -ne $version -or $cargoVersion -ne $version) {
             throw 'Release tag and application versions must match'
           }
-      - run: node --test tests/tokenFormat.test.mjs tests/updateInstaller.test.mjs
+      - run: node --test "tests/*.test.mjs"
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --test pipeline pricing_
       - uses: tauri-apps/tauri-action@action-v0.6.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -43,8 +44,16 @@ jobs:
           projectPath: .
           tagName: v__VERSION__
           releaseName: Willow v__VERSION__
-          releaseBody: "Refines the update reminder into a compact notification bar and aligns the update actions in Settings."
+          releaseBody: "Signed Windows x64 installer. Release notes are prepared before this draft is published."
           releaseDraft: true
           prerelease: false
           updaterJsonPreferNsis: true
           args: "--bundles nsis --target x86_64-pc-windows-msvc"
+      - name: Install and launch the Windows release
+        shell: pwsh
+        env:
+          WILLOW_QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $installer = "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/Willow_${version}_x64-setup.exe"
+          ./.github/scripts/windows-install-smoke.ps1 -Installer $installer -Version $version

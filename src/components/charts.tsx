@@ -15,13 +15,12 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import type { DailyRow, ModelRow } from "@/lib/api";
+import type { DailyRow } from "@/lib/api";
 import {
   agentColor,
   agentLabel,
   CHART_PALETTE,
   formatCost,
-  modelDisplayNames,
 } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 
@@ -255,22 +254,6 @@ export interface PieDatum {
   name: string;
   value: number;
   color?: string;
-}
-
-/** Pie slices for the top `limit` models: keyed by the full model id,
- *  labeled with short names that stay distinct when two ids collide. */
-export function modelPie(
-  models: ModelRow[],
-  metric: "cost" | "totalTokens",
-  limit: number,
-): PieDatum[] {
-  const top = models.slice(0, limit);
-  const names = modelDisplayNames(top.map((m) => m.model));
-  return top.map((m) => ({
-    key: m.model,
-    name: names.get(m.model) ?? m.model,
-    value: m[metric],
-  }));
 }
 
 export function DistributionPie({

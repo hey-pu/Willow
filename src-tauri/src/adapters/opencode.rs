@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::adapters::util;
+use crate::adapters::ParseResult;
 use crate::types::UsageRecord;
 
 pub const AGENT: &str = "opencode";
@@ -61,7 +62,7 @@ pub fn collect_files() -> Vec<PathBuf> {
     files
 }
 
-pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
+pub fn parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
     if path.extension().is_some_and(|e| e == "db") {
         parse_db(path)
     } else {
@@ -99,10 +100,8 @@ fn push_unique(records: &mut Vec<UsageRecord>, seen: &mut HashSet<String>, rec: 
     }
 }
 
-fn parse_db(path: &Path) -> Vec<UsageRecord> {
-    let Some(conn) = util::open_readonly_db(path) else {
-        return Vec::new();
-    };
+fn parse_db(path: &Path) -> ParseResult<Vec<UsageRecord>> {
+    let conn = util::open_readonly_db(path)?;
     let mut records = Vec::new();
     let mut seen = HashSet::new();
     // Message ids already counted from the legacy table: the v2 migration
@@ -110,59 +109,60 @@ fn parse_db(path: &Path) -> Vec<UsageRecord> {
     // if its payload was rewritten (ccusage `seen_message_ids`).
     let mut legacy_ids: HashSet<String> = HashSet::new();
 
-    if util::table_exists(&conn, "message") {
-        if let Ok(mut stmt) = conn.prepare("SELECT id, session_id, data FROM message") {
-            if let Ok(rows) = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0).unwrap_or(None),
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            }) {
-                for (id, session, data) in rows.flatten() {
-                    let Some(value) = data.and_then(|d| serde_json::from_str::<Value>(&d).ok())
-                    else {
-                        continue;
-                    };
-                    if let Some(rec) = record_from_value(&value, session.as_deref()) {
-                        legacy_ids.extend(id);
-                        push_unique(&mut records, &mut seen, rec);
-                    }
-                }
+    let has_legacy = util::table_exists(&conn, "message")?;
+    let has_v2 = util::table_exists(&conn, "session_message")?;
+    if !has_legacy && !has_v2 {
+        return Err("database has no supported OpenCode message table".into());
+    }
+    if has_legacy {
+        let mut stmt = conn.prepare("SELECT id, session_id, data FROM message")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, session, data) = row?;
+            let Some(value) = data.and_then(|d| serde_json::from_str::<Value>(&d).ok()) else {
+                continue;
+            };
+            if let Some(rec) = record_from_value(&value, session.as_deref()) {
+                legacy_ids.extend(id);
+                push_unique(&mut records, &mut seen, rec);
             }
         }
     }
 
-    if util::table_exists(&conn, "session_message") {
-        for (id, rec) in parse_session_messages(&conn) {
+    if has_v2 {
+        for (id, rec) in parse_session_messages(&conn)? {
             if !legacy_ids.contains(&id) {
                 push_unique(&mut records, &mut seen, rec);
             }
         }
     }
-    records
+    Ok(records)
 }
 
 /// OpenCode v2 `session_message` rows (ccusage `load_entries_from_database`
 /// v2 branch). `data` holds the assistant payload with the model under
 /// `model.{id|modelID, providerID}`; `time_created` and `seq` are optional
 /// columns depending on the schema version.
-fn parse_session_messages(conn: &rusqlite::Connection) -> Vec<(String, UsageRecord)> {
-    let columns = util::table_columns(conn, "session_message");
+fn parse_session_messages(conn: &rusqlite::Connection) -> ParseResult<Vec<(String, UsageRecord)>> {
+    let columns = util::table_columns(conn, "session_message")?;
     let has = |c: &str| columns.iter().any(|x| x == c);
     if !["id", "session_id", "type", "data"].iter().all(|c| has(c)) {
-        return Vec::new();
+        return Err("session_message is missing required columns".into());
     }
     let sql = format!(
         "SELECT id, session_id, type, data, {}, {} FROM session_message",
         if has("time_created") { "time_created" } else { "NULL" },
         if has("seq") { "seq" } else { "NULL" },
     );
-    let fork_cutoffs = fork_copy_cutoffs(conn);
-    let Ok(mut stmt) = conn.prepare(&sql) else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map([], |row| {
+    let fork_cutoffs = fork_copy_cutoffs(conn)?;
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |row| {
         let created = row
             .get::<_, Option<i64>>(4)
             .or_else(|_| row.get::<_, Option<f64>>(4).map(|f| f.map(|f| f as i64)))
@@ -175,12 +175,11 @@ fn parse_session_messages(conn: &rusqlite::Connection) -> Vec<(String, UsageReco
             created,
             row.get::<_, Option<i64>>(5).unwrap_or(None),
         ))
-    }) else {
-        return Vec::new();
-    };
+    })?;
 
     let mut records = Vec::new();
-    for (id, session, kind, data, created, seq) in rows.flatten() {
+    for row in rows {
+        let (id, session, kind, data, created, seq) = row?;
         if kind.as_deref() != Some("assistant") {
             continue;
         }
@@ -222,41 +221,38 @@ fn parse_session_messages(conn: &rusqlite::Connection) -> Vec<(String, UsageReco
             records.push((id, rec));
         }
     }
-    records
+    Ok(records)
 }
 
 /// Largest copied `seq` per fork session (ccusage `fork_copy_cutoffs`):
 /// `session_v2` links a fork to its parent and boundary message; rows of
 /// the fork at or below the cutoff are the copied parent history.
-fn fork_copy_cutoffs(conn: &rusqlite::Connection) -> HashMap<String, i64> {
+fn fork_copy_cutoffs(conn: &rusqlite::Connection) -> ParseResult<HashMap<String, i64>> {
     let mut cutoffs = HashMap::new();
-    if !util::table_exists(conn, "session_v2") {
-        return cutoffs;
+    if !util::table_exists(conn, "session_v2")? {
+        return Ok(cutoffs);
     }
-    let v2_cols = util::table_columns(conn, "session_v2");
-    let msg_cols = util::table_columns(conn, "session_message");
+    let v2_cols = util::table_columns(conn, "session_v2")?;
+    let msg_cols = util::table_columns(conn, "session_message")?;
     let has = |cols: &[String], names: &[&str]| names.iter().all(|n| cols.iter().any(|c| c == n));
     if !has(&v2_cols, &["id", "fork_session_id", "fork_boundary"])
         || !has(&msg_cols, &["id", "session_id", "seq"])
     {
-        return cutoffs;
+        return Ok(cutoffs);
     }
-    let Ok(mut stmt) = conn.prepare(
+    let mut stmt = conn.prepare(
         "SELECT id, fork_session_id, fork_boundary FROM session_v2
          WHERE fork_session_id IS NOT NULL AND fork_boundary IS NOT NULL",
-    ) else {
-        return cutoffs;
-    };
-    let Ok(rows) = stmt.query_map([], |row| {
+    )?;
+    let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, Option<String>>(0)?,
             row.get::<_, Option<String>>(1)?,
             row.get::<_, Option<String>>(2)?,
         ))
-    }) else {
-        return cutoffs;
-    };
-    for (fork_id, parent_id, boundary) in rows.flatten() {
+    })?;
+    for row in rows {
+        let (fork_id, parent_id, boundary) = row?;
         let (Some(fork_id), Some(parent_id), Some(boundary)) = (fork_id, parent_id, boundary)
         else {
             continue;
@@ -264,50 +260,44 @@ fn fork_copy_cutoffs(conn: &rusqlite::Connection) -> HashMap<String, i64> {
         if fork_id.is_empty() || parent_id.is_empty() {
             continue;
         }
-        if let Some(cutoff) = fork_copy_cutoff(conn, &parent_id, &boundary) {
+        if let Some(cutoff) = fork_copy_cutoff(conn, &parent_id, &boundary)? {
             cutoffs.insert(fork_id, cutoff);
         }
     }
-    cutoffs
+    Ok(cutoffs)
 }
 
 /// The parent's boundary `seq` for a `through` fork, or the parent's last
 /// `seq` below it for a `before` fork; `None` (keep every row) when the
 /// boundary cannot be resolved.
-fn fork_copy_cutoff(conn: &rusqlite::Connection, parent_id: &str, boundary: &str) -> Option<i64> {
-    let boundary: Value = serde_json::from_str(boundary).ok()?;
-    let kind = boundary.get("type")?.as_str()?;
-    let message_id = boundary.get("messageID")?.as_str()?;
-    let boundary_seq: i64 = conn
-        .query_row(
-            "SELECT seq FROM session_message WHERE session_id = ?1 AND id = ?2 LIMIT 1",
-            [parent_id, message_id],
-            |row| row.get(0),
-        )
-        .ok()?;
+fn fork_copy_cutoff(conn: &rusqlite::Connection, parent_id: &str, boundary: &str) -> rusqlite::Result<Option<i64>> {
+    use rusqlite::OptionalExtension;
+    let Ok(boundary) = serde_json::from_str::<Value>(boundary) else { return Ok(None) };
+    let (Some(kind), Some(message_id)) = (
+        boundary.get("type").and_then(Value::as_str),
+        boundary.get("messageID").and_then(Value::as_str),
+    ) else { return Ok(None) };
+    let seq = conn.query_row(
+        "SELECT seq FROM session_message WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+        [parent_id, message_id],
+        |row| row.get::<_, Option<i64>>(0),
+    ).optional()?.flatten();
+    let Some(boundary_seq) = seq else { return Ok(None) };
     match kind {
-        "through" => Some(boundary_seq),
-        // `seq` is sparse, so `boundary_seq - 1` could swallow fork rows.
-        "before" => conn
-            .query_row(
-                "SELECT MAX(seq) FROM session_message WHERE session_id = ?1 AND seq < ?2",
-                rusqlite::params![parent_id, boundary_seq],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .ok()
-            .flatten(),
-        _ => None,
+        "through" => Ok(Some(boundary_seq)),
+        "before" => conn.query_row(
+            "SELECT MAX(seq) FROM session_message WHERE session_id = ?1 AND seq < ?2",
+            rusqlite::params![parent_id, boundary_seq],
+            |row| row.get(0),
+        ),
+        _ => Ok(None),
     }
 }
 
-fn parse_json(path: &Path) -> Vec<UsageRecord> {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&content) else {
-        return Vec::new();
-    };
-    record_from_value(&value, None).into_iter().collect()
+fn parse_json(path: &Path) -> ParseResult<Vec<UsageRecord>> {
+    let content = std::fs::read_to_string(path)?;
+    let value = serde_json::from_str::<Value>(&content)?;
+    Ok(record_from_value(&value, None).into_iter().collect())
 }
 
 fn record_from_value(value: &Value, session_hint: Option<&str>) -> Option<UsageRecord> {
@@ -357,6 +347,7 @@ fn record_from_value(value: &Value, session_hint: Option<&str>) -> Option<UsageR
     );
 
     Some(UsageRecord {
+        request_count: 1,
         agent: AGENT.to_string(),
         project: "OpenCode".to_string(),
         session_id,
@@ -502,7 +493,7 @@ mod tests {
         .unwrap();
         drop(db);
 
-        let records = parse_file(&path);
+        let records = parse_file(&path).unwrap();
         let inputs: Vec<u64> = records.iter().map(|r| r.input_tokens).collect();
         assert_eq!(inputs, vec![100, 10, 20, 30, 99]);
         assert!(records.iter().all(|r| r.dedup_key.is_some()));
@@ -533,7 +524,7 @@ mod tests {
         )
         .unwrap();
         drop(db);
-        let records = parse_file(&path);
+        let records = parse_file(&path).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].session_id, "legacy-session");
         assert_eq!(records[0].input_tokens, 120);

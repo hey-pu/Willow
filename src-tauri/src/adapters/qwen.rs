@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::adapters::util;
+use crate::adapters::ParseResult;
 use crate::types::UsageRecord;
 
 pub const AGENT: &str = "qwen";
@@ -83,10 +84,8 @@ fn split_usage(usage: &Value) -> Option<(u64, u64, u64)> {
     (input > 0 || output > 0 || cached > 0).then_some((input, output, cached))
 }
 
-pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
+pub fn parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
+    let content = std::fs::read_to_string(path)?;
     let project = project_from_path(path).unwrap_or_else(|| "qwen".to_string());
     let file_stem = path
         .file_stem()
@@ -121,6 +120,7 @@ pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
             "qwen:{session_id}:{ts}:{model}:{input}:{output}:{cache_read}"
         );
         records.push(UsageRecord {
+            request_count: 1,
             agent: AGENT.to_string(),
             project: project.clone(),
             session_id,
@@ -135,7 +135,7 @@ pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
             dedup_key: Some(dedup_key),
         });
     }
-    records
+    Ok(records)
 }
 
 #[cfg(test)]

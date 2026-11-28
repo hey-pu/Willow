@@ -79,18 +79,16 @@ pub fn collect_with_ext(dir: &Path, exts: &[&str], files: &mut Vec<PathBuf>) {
 /// Stream a file line by line as raw bytes (trailing `\n` / `\r\n`
 /// stripped), without loading the whole file into memory. Lines are not
 /// required to be UTF-8; `serde_json::from_slice` validates what it
-/// needs. Returns `false` when the file cannot be opened.
-pub fn for_each_line(path: &Path, mut f: impl FnMut(&[u8])) -> bool {
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
+/// needs.
+pub fn for_each_line(path: &Path, mut f: impl FnMut(&[u8])) -> std::io::Result<()> {
+    let file = std::fs::File::open(path)?;
     let mut reader = std::io::BufReader::new(file);
     let mut buf: Vec<u8> = Vec::new();
     loop {
         buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
+        match reader.read_until(b'\n', &mut buf)? {
+            0 => break,
+            _ => {
                 let mut line = buf.as_slice();
                 if let Some(rest) = line.strip_suffix(b"\n") {
                     line = rest;
@@ -102,19 +100,19 @@ pub fn for_each_line(path: &Path, mut f: impl FnMut(&[u8])) -> bool {
             }
         }
     }
-    true
+    Ok(())
 }
 
 /// First line of a file (without the newline), reading nothing beyond it.
-pub fn first_line(path: &Path) -> Option<Vec<u8>> {
-    let file = std::fs::File::open(path).ok()?;
+pub fn first_line(path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
     let mut reader = std::io::BufReader::new(file);
     let mut buf = Vec::new();
-    reader.read_until(b'\n', &mut buf).ok()?;
+    reader.read_until(b'\n', &mut buf)?;
     while matches!(buf.last(), Some(b'\n' | b'\r')) {
         buf.pop();
     }
-    Some(buf)
+    Ok(buf)
 }
 
 /// Byte-substring test used as a cheap pre-filter before JSON parsing
@@ -132,35 +130,32 @@ pub fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 /// connection is used by a single scan thread. The busy timeout bounds
 /// how long a read waits while the owning app holds a checkpoint or
 /// recovery lock instead of failing the scan immediately.
-pub fn open_readonly_db(path: &Path) -> Option<rusqlite::Connection> {
+pub fn open_readonly_db(path: &Path) -> rusqlite::Result<rusqlite::Connection> {
     use rusqlite::OpenFlags;
     let conn = rusqlite::Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    conn.busy_timeout(std::time::Duration::from_millis(2000)).ok()?;
-    Some(conn)
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(2000))?;
+    Ok(conn)
 }
 
 /// Whether a table exists in an open SQLite database.
-pub fn table_exists(conn: &rusqlite::Connection, table: &str) -> bool {
+pub fn table_exists(conn: &rusqlite::Connection, table: &str) -> rusqlite::Result<bool> {
     conn.query_row(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
         [table],
-        |_| Ok(()),
+        |row| row.get(0),
     )
-    .is_ok()
 }
 
-/// Column names of `table` (empty when the table is missing).
-pub fn table_columns(conn: &rusqlite::Connection, table: &str) -> Vec<String> {
+/// Column names of `table`.
+pub fn table_columns(conn: &rusqlite::Connection, table: &str) -> rusqlite::Result<Vec<String>> {
     // Table names cannot be bound as parameters; callers only pass
     // compile-time literals, but quote defensively anyway.
     let sql = format!("SELECT * FROM \"{}\" LIMIT 0", table.replace('"', "\"\""));
     conn.prepare(&sql)
         .map(|stmt| stmt.column_names().into_iter().map(str::to_string).collect())
-        .unwrap_or_default()
 }
 
 /// File mtime as epoch milliseconds (0 when unavailable).
@@ -328,12 +323,12 @@ mod tests {
         let path = root.join("f.jsonl");
         std::fs::write(&path, b"{\"a\":1}\r\n\xff\xfe\n{\"b\":2}").unwrap();
         let mut lines: Vec<Vec<u8>> = Vec::new();
-        assert!(for_each_line(&path, |l| lines.push(l.to_vec())));
+        for_each_line(&path, |l| lines.push(l.to_vec())).unwrap();
         assert_eq!(
             lines,
             vec![b"{\"a\":1}".to_vec(), b"\xff\xfe".to_vec(), b"{\"b\":2}".to_vec()]
         );
-        assert!(!for_each_line(&root.join("missing"), |_| {}));
+        assert!(for_each_line(&root.join("missing"), |_| {}).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -347,9 +342,9 @@ mod tests {
                 .unwrap();
         }
         let conn = open_readonly_db(&path).expect("open read-only");
-        assert!(table_exists(&conn, "t"));
-        assert!(!table_exists(&conn, "missing"));
-        assert_eq!(table_columns(&conn, "t"), vec!["a".to_string()]);
+        assert!(table_exists(&conn, "t").unwrap());
+        assert!(!table_exists(&conn, "missing").unwrap());
+        assert_eq!(table_columns(&conn, "t").unwrap(), vec!["a".to_string()]);
         assert!(conn.execute("INSERT INTO t VALUES (2)", []).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -29,7 +29,7 @@ pub struct AdapterDef {
     pub agent: &'static str,
     pub data_dirs: fn() -> Vec<PathBuf>,
     pub collect_files: fn() -> Vec<PathBuf>,
-    pub parse_file: fn(&Path) -> Vec<UsageRecord>,
+    pub parse_file: fn(&Path) -> ParseResult<Vec<UsageRecord>>,
     /// Resumable parser for append-only logs: parses complete lines from
     /// a byte offset, resuming from the adapter state saved last time, so
     /// a growing session log is never re-read from the start.
@@ -37,7 +37,9 @@ pub struct AdapterDef {
 }
 
 /// `(file, start offset, saved state) -> parse result`.
-pub type AppendParser = fn(&Path, u64, Option<&str>) -> AppendParse;
+pub type AppendParser = fn(&Path, u64, Option<&str>) -> ParseResult<AppendParse>;
+
+pub type ParseResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Result of an incremental parse.
 pub struct AppendParse {

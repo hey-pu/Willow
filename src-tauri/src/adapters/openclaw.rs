@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::adapters::util;
+use crate::adapters::ParseResult;
 use crate::types::UsageRecord;
 
 pub const AGENT: &str = "openclaw";
@@ -105,7 +106,7 @@ fn agent_databases(root: &Path) -> Vec<PathBuf> {
     dbs
 }
 
-pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
+pub fn parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
     if path.file_name().is_some_and(|n| n == AGENT_DB_FILE) {
         parse_agent_db(path)
     } else {
@@ -175,6 +176,7 @@ fn record_from_event(
         "openclaw:{session_id}:{ts}:{model}:{input}:{output}:{cache_write}:{cache_read}"
     );
     Some(UsageRecord {
+        request_count: 1,
         agent: AGENT.to_string(),
         project: "OpenClaw".to_string(),
         session_id: session_id.to_string(),
@@ -202,7 +204,7 @@ fn session_from_path(path: &Path) -> String {
     }
 }
 
-fn parse_jsonl(path: &Path) -> Vec<UsageRecord> {
+fn parse_jsonl(path: &Path) -> ParseResult<Vec<UsageRecord>> {
     let session_id = session_from_path(path);
     let fallback_ts = util::mtime_ms(path);
     let mut current_model: Option<String> = None;
@@ -229,27 +231,20 @@ fn parse_jsonl(path: &Path) -> Vec<UsageRecord> {
             current_model.as_deref(),
             fallback_ts,
         ));
-    });
-    records
+    })?;
+    Ok(records)
 }
 
 /// Per-agent SQLite store (ccusage `read_agent_database`). Rows arrive in
 /// (session, seq) order; the tracked model resets on session boundaries
 /// exactly like the per-file state of the JSONL path.
-fn parse_agent_db(path: &Path) -> Vec<UsageRecord> {
-    let Some(conn) = util::open_readonly_db(path) else {
-        return Vec::new();
-    };
-    if !util::table_exists(&conn, "transcript_events") {
-        return Vec::new();
-    }
-    let Ok(mut stmt) = conn.prepare(
+fn parse_agent_db(path: &Path) -> ParseResult<Vec<UsageRecord>> {
+    let conn = util::open_readonly_db(path)?;
+    let mut stmt = conn.prepare(
         "SELECT session_id, event_json, created_at FROM transcript_events
          ORDER BY session_id ASC, seq ASC",
-    ) else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map([], |row| {
+    )?;
+    let rows = stmt.query_map([], |row| {
         let created = row
             .get::<_, Option<i64>>(2)
             .or_else(|_| row.get::<_, Option<f64>>(2).map(|f| f.map(|f| f.trunc() as i64)))
@@ -259,14 +254,13 @@ fn parse_agent_db(path: &Path) -> Vec<UsageRecord> {
             row.get::<_, Option<String>>(1)?,
             created,
         ))
-    }) else {
-        return Vec::new();
-    };
+    })?;
 
     let mut current_session: Option<String> = None;
     let mut current_model: Option<String> = None;
     let mut records = Vec::new();
-    for (session, event_json, created) in rows.flatten() {
+    for row in rows {
+        let (session, event_json, created) = row?;
         let (Some(session), Some(event_json)) = (session, event_json) else {
             continue;
         };
@@ -292,7 +286,7 @@ fn parse_agent_db(path: &Path) -> Vec<UsageRecord> {
             fallback_ts,
         ));
     }
-    records
+    Ok(records)
 }
 
 #[cfg(test)]
@@ -379,7 +373,7 @@ mod tests {
         )
         .unwrap();
 
-        let from_db = parse_file(&db_path);
+        let from_db = parse_file(&db_path).unwrap();
         assert_eq!(from_db.len(), 2);
         // `other` session: model state reset, created_at as fallback ts.
         assert_eq!(from_db[0].session_id, "other");
@@ -388,7 +382,7 @@ mod tests {
         assert_eq!(from_db[1].model, "gpt-5.2");
         assert_eq!(from_db[1].cost_usd, Some(0.51));
 
-        let from_jsonl = parse_file(&jsonl);
+        let from_jsonl = parse_file(&jsonl).unwrap();
         assert_eq!(from_jsonl.len(), 1);
         assert_eq!(from_jsonl[0].dedup_key, from_db[1].dedup_key);
 

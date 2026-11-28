@@ -6,6 +6,7 @@ import {
   type ModelRow,
   type QueryParams,
   type SessionRow,
+  type SessionsPageData,
 } from "@/lib/api";
 import {
   agentLabel,
@@ -15,6 +16,7 @@ import {
   shortModelName,
 } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
+import { sessionDetailKey } from "@/lib/sessionDetail";
 import { cn } from "@/lib/utils";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -34,7 +36,9 @@ import { UnpricedBadge } from "@/components/UnpricedBadge";
 /** Per-session model rows, or "error" when that query failed. */
 type Detail = ModelRow[] | "error";
 
-const sessionKey = (s: SessionRow) => `${s.agent}:${s.sessionId}`;
+type SessionIdentity = Pick<SessionRow, "agent" | "sessionId">;
+const sessionKey = (s: SessionIdentity) => JSON.stringify([s.agent, s.sessionId]);
+const PAGE_SIZE = 50;
 
 const AGENT_BADGE: Record<string, "warning" | "success" | "info"> = {
   "claude-code": "warning",
@@ -50,91 +54,138 @@ export function SessionsPage({
   refreshKey: number;
 }) {
   const { t } = useI18n();
-  const [sessions, setSessions] = useState<SessionRow[] | null>(null);
-  const [error, setError] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [search, setSearch] = useState("");
-  const [agentFilter, setAgentFilter] = useState<string>("all");
-  const [expanded, setExpanded] = useState<string | null>(null);
-  const [detail, setDetail] = useState<Record<string, Detail>>({});
+  const [querySearch, setQuerySearch] = useState("");
+  const [agentFilter, setAgentFilter] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<SessionIdentity | null>(null);
+  const { sinceMs, untilMs, costMode } = params;
 
-  // Cached per-session model rows go stale when the data changes or the
-  // cost mode re-prices them; drop them (the open row refetches below).
-  useEffect(() => {
-    setDetail({});
-  }, [refreshKey, params.costMode]);
+  const detailScope = useMemo(
+    () => ({ params: { sinceMs, untilMs, costMode }, refreshKey }),
+    [sinceMs, untilMs, costMode, refreshKey],
+  );
+  const [detailCache, setDetailCache] = useState<{
+    scope: typeof detailScope;
+    entries: Record<string, Detail>;
+  }>({ scope: detailScope, entries: {} });
+  const detailKey = expanded
+    ? sessionDetailKey({ ...expanded, ...detailScope.params, refreshKey })
+    : null;
+  const detail = detailKey && detailCache.scope === detailScope
+    ? detailCache.entries[detailKey]
+    : undefined;
 
-  // Load the expanded session's model rows unless cached.
   useEffect(() => {
-    if (!expanded || detail[expanded] !== undefined) return;
-    // Agent ids never contain ":", so the first one splits the key.
-    const sep = expanded.indexOf(":");
-    const agent = expanded.slice(0, sep);
-    const sessionId = expanded.slice(sep + 1);
+    setDetailCache((cache) => cache.scope === detailScope
+      ? cache
+      : { scope: detailScope, entries: {} });
+  }, [detailScope]);
+
+  useEffect(() => {
+    if (!expanded || !detailKey || detail !== undefined) return;
+    const { agent, sessionId } = expanded;
     let cancelled = false;
+    const saveDetail = (result: Detail) => {
+      if (cancelled) return;
+      setDetailCache((cache) => cache.scope === detailScope
+        ? { ...cache, entries: { ...cache.entries, [detailKey]: result } }
+        : cache);
+    };
     api
-      .getSessionModels(agent, sessionId, params)
-      .then((rows) => {
-        if (!cancelled) setDetail((d) => ({ ...d, [expanded]: rows }));
-      })
+      .getSessionModels(agent, sessionId, detailScope.params)
+      .then(saveDetail)
       .catch((e) => {
-        console.error("session detail failed:", e);
-        if (!cancelled) setDetail((d) => ({ ...d, [expanded]: "error" }));
+        if (!cancelled) console.error("session detail failed:", e);
+        saveDetail("error");
       });
     return () => {
       cancelled = true;
     };
-  }, [expanded, detail, params.costMode, params.sinceMs, params.untilMs]);
+  }, [expanded, detail, detailKey, detailScope]);
 
-  const retryDetail = (key: string) =>
-    setDetail((d) => {
-      const next = { ...d };
-      delete next[key];
-      return next;
+  const retryDetail = () => {
+    if (!detailKey) return;
+    setDetailCache((cache) => {
+      if (cache.scope !== detailScope) return cache;
+      const entries = { ...cache.entries };
+      delete entries[detailKey];
+      return { ...cache, entries };
     });
+  };
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setQuerySearch(search.trim()), 200);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  const query = useMemo(
+    () => ({
+      args: {
+        ...detailScope.params,
+        search: querySearch || undefined,
+        agent: agentFilter ?? undefined,
+        limit: PAGE_SIZE,
+      },
+      dateKey: JSON.stringify([sinceMs, untilMs]),
+    }),
+    [detailScope, querySearch, agentFilter, sinceMs, untilMs, attempt],
+  );
+  const [agentOptions, setAgentOptions] = useState<{ dateKey: string; agents: string[] }>();
+  const [result, setResult] = useState<{
+    query: typeof query;
+    page: SessionsPageData | null;
+    more: "loading" | "error" | null;
+  }>();
+  const current = result?.query === query ? result : undefined;
+  const page = current?.page;
+  const agents = agentOptions?.dateKey === query.dateKey ? agentOptions.agents : [];
 
   useEffect(() => {
     let cancelled = false;
-    setError(false);
     api
-      .getSessions({ ...params, limit: 300 })
-      .then((s) => !cancelled && setSessions(s))
-      .catch(() => !cancelled && setError(true));
+      .getSessionsPage(query.args)
+      .then((next) => {
+        if (cancelled) return;
+        setAgentOptions({ dateKey: query.dateKey, agents: next.agents });
+        setResult({ query, page: next, more: null });
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        console.error("sessions query failed:", error);
+        setResult({ query, page: null, more: null });
+      });
     return () => {
       cancelled = true;
     };
-  }, [params.sinceMs, params.untilMs, params.costMode, refreshKey, attempt]);
+  }, [query]);
 
-  const agents = useMemo(
-    () => [...new Set((sessions ?? []).map((s) => s.agent))].sort(),
-    [sessions],
-  );
-
-  const filtered = useMemo(() => {
-    if (!sessions) return [];
-    const q = search.trim().toLowerCase();
-    return sessions.filter((s) => {
-      if (agentFilter !== "all" && s.agent !== agentFilter) return false;
-      if (!q) return true;
-      return (
-        s.project.toLowerCase().includes(q) ||
-        s.sessionId.toLowerCase().includes(q) ||
-        s.models.toLowerCase().includes(q)
-      );
-    });
-  }, [sessions, search, agentFilter]);
-
-  const toggleExpand = (s: SessionRow) => {
-    const key = sessionKey(s);
-    setExpanded((cur) => (cur === key ? null : key));
+  const loadMore = () => {
+    if (!page?.nextCursor || current?.more === "loading") return;
+    const loading = { query, page, more: "loading" } as const;
+    setResult(loading);
+    api
+      .getSessionsPage({ ...query.args, cursor: page.nextCursor })
+      .then((next) => {
+        setResult((state) => state === loading ? {
+          query,
+          page: { ...next, rows: [...page.rows, ...next.rows] },
+          more: null,
+        } : state);
+      })
+      .catch((error) => {
+        console.error("sessions page failed:", error);
+        setResult((state) => state === loading ? { ...loading, more: "error" } : state);
+      });
   };
 
-  if (error) {
-    return <LoadError onRetry={() => setAttempt((a) => a + 1)} />;
-  }
-  if (!sessions) {
-    return <Skeleton className="h-80" />;
-  }
+  const toggleExpand = (s: SessionRow) => {
+    const { agent, sessionId } = s;
+    setExpanded((cur) => cur?.agent === agent && cur.sessionId === sessionId
+      ? null
+      : { agent, sessionId });
+  };
+  const expandedKey = expanded && sessionKey(expanded);
 
   return (
     <Card>
@@ -142,16 +193,18 @@ export function SessionsPage({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <CardTitle>
             {t("sessions.title")}{" "}
-            <span className="text-xs font-normal">({filtered.length})</span>
+            {page && <span className="text-xs font-normal">({formatNumber(page.total)})</span>}
           </CardTitle>
           <div className="flex flex-wrap items-center gap-2">
             {/* Agent filter */}
             <div className="flex rounded-lg border border-border p-0.5">
               <button
-                onClick={() => setAgentFilter("all")}
+                type="button"
+                onClick={() => setAgentFilter(null)}
+                aria-pressed={agentFilter === null}
                 className={cn(
                   "rounded-md px-3 py-1 text-xs font-medium transition-colors",
-                  agentFilter === "all"
+                  agentFilter === null
                     ? "bg-primary/10 text-primary"
                     : "text-muted-foreground hover:text-foreground",
                 )}
@@ -161,7 +214,9 @@ export function SessionsPage({
               {agents.map((a) => (
                 <button
                   key={a}
+                  type="button"
                   onClick={() => setAgentFilter(a)}
+                  aria-pressed={agentFilter === a}
                   className={cn(
                     "rounded-md px-3 py-1 text-xs font-medium transition-colors",
                     agentFilter === a
@@ -180,46 +235,72 @@ export function SessionsPage({
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder={t("sessions.search")}
+                aria-label={t("sessions.search")}
                 className="h-8 w-56 rounded-lg border border-border bg-transparent pl-8 pr-3 text-xs outline-none transition-colors focus:border-primary"
               />
             </div>
           </div>
         </div>
       </CardHeader>
-      <CardContent className="p-0">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead className="w-8" />
-              <TableHead>{t("th.project")}</TableHead>
-              <TableHead>{t("th.agent")}</TableHead>
-              <TableHead>{t("th.models")}</TableHead>
-              <TableHead>{t("th.lastActivity")}</TableHead>
-              <TableHead className="text-right">{t("th.requests")}</TableHead>
-              <TableHead className="text-right">{t("th.tokens")}</TableHead>
-              <TableHead className="text-right">{t("th.cost")}</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {filtered.map((s) => {
-              const key = sessionKey(s);
-              const isOpen = expanded === key;
-              return (
-                <SessionRowGroup
-                  key={key}
-                  session={s}
-                  isOpen={isOpen}
-                  detail={detail[key]}
-                  onToggle={() => toggleExpand(s)}
-                  onRetry={() => retryDetail(key)}
-                />
-              );
-            })}
-          </TableBody>
-        </Table>
-        {filtered.length === 0 && (
+      <CardContent className="p-0" aria-busy={!current || current.more === "loading"}>
+        {page ? (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead className="w-8" />
+                <TableHead>{t("th.project")}</TableHead>
+                <TableHead>{t("th.agent")}</TableHead>
+                <TableHead>{t("th.models")}</TableHead>
+                <TableHead>{t("th.lastActivity")}</TableHead>
+                <TableHead className="text-right">{t("th.requests")}</TableHead>
+                <TableHead className="text-right">{t("th.tokens")}</TableHead>
+                <TableHead className="text-right">{t("th.cost")}</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {page.rows.map((s) => {
+                const key = sessionKey(s);
+                const isOpen = expandedKey === key;
+                return (
+                  <SessionRowGroup
+                    key={key}
+                    session={s}
+                    isOpen={isOpen}
+                    detail={isOpen ? detail : undefined}
+                    onToggle={() => toggleExpand(s)}
+                    onRetry={retryDetail}
+                  />
+                );
+              })}
+            </TableBody>
+          </Table>
+        ) : current ? (
+          <LoadError onRetry={() => setAttempt((a) => a + 1)} />
+        ) : (
+          <Skeleton className="h-80" />
+        )}
+        {page?.rows.length === 0 && (
           <div className="flex h-32 items-center justify-center text-sm text-muted-foreground">
-            {t("sessions.empty")}
+            {t(querySearch || agentFilter ? "sessions.noMatches" : "sessions.empty")}
+          </div>
+        )}
+        {page?.nextCursor && (
+          <div className="flex items-center justify-center gap-3 border-t border-border p-3">
+            {current?.more === "error" && (
+              <span role="status" className="text-xs text-muted-foreground">
+                {t("common.loadFailed")}
+              </span>
+            )}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={loadMore}
+              disabled={current?.more === "loading"}
+            >
+              {t(current?.more === "loading" ? "sessions.loading"
+                : current?.more === "error" ? "common.retry" : "sessions.loadMore")}
+            </Button>
           </div>
         )}
       </CardContent>

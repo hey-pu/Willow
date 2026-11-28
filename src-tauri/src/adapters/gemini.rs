@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::adapters::util;
+use crate::adapters::ParseResult;
 use crate::types::UsageRecord;
 
 pub const AGENT: &str = "gemini";
@@ -118,6 +119,7 @@ fn build_record(
         )
     });
     Some(UsageRecord {
+        request_count: 1,
         agent: AGENT.to_string(),
         project: "Gemini".to_string(),
         session_id: session_id.to_string(),
@@ -133,10 +135,8 @@ fn build_record(
     })
 }
 
-pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
+pub fn parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
+    let content = std::fs::read_to_string(path)?;
     let file_stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -144,12 +144,10 @@ pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
     let fallback_ts = util::mtime_ms(path);
 
     if path.extension().is_some_and(|e| e == "jsonl") {
-        parse_jsonl(&content, &file_stem, fallback_ts)
+        Ok(parse_jsonl(&content, &file_stem, fallback_ts))
     } else {
-        let Ok(value) = serde_json::from_str::<Value>(&content) else {
-            return Vec::new();
-        };
-        parse_session_value(&value, &file_stem, fallback_ts)
+        let value = serde_json::from_str::<Value>(&content)?;
+        Ok(parse_session_value(&value, &file_stem, fallback_ts))
     }
 }
 

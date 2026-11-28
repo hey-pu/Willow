@@ -31,6 +31,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::adapters::util;
+use crate::adapters::ParseResult;
 use crate::types::UsageRecord;
 
 pub const AGENT: &str = "pi";
@@ -107,8 +108,8 @@ fn parse_header(line: &[u8]) -> Option<Header> {
     })
 }
 
-fn read_header(path: &Path) -> Option<Header> {
-    parse_header(&util::first_line(path)?)
+fn read_header(path: &Path) -> std::io::Result<Option<Header>> {
+    Ok(parse_header(&util::first_line(path)?))
 }
 
 /// Everything ccusage compares to decide that a child usage line is a
@@ -172,14 +173,14 @@ fn non_empty_str(v: Option<&Value>) -> Option<String> {
 
 /// Read one session file. Entry links (needed only for replay matching)
 /// are collected when `with_links` is set.
-fn read_session(path: &Path, with_links: bool) -> Option<Session> {
+fn read_session(path: &Path, with_links: bool) -> std::io::Result<Session> {
     let project = project_from_path(path);
     let session_id = session_from_path(path);
     let mut header = None;
     let mut links: Vec<Link> = Vec::new();
     let mut usage: Vec<Usage> = Vec::new();
     let mut first = true;
-    let opened = util::for_each_line(path, |line| {
+    util::for_each_line(path, |line| {
         if first {
             first = false;
             header = parse_header(line);
@@ -202,16 +203,13 @@ fn read_session(path: &Path, with_links: bool) -> Option<Session> {
         if let Ok(value) = serde_json::from_slice::<Value>(line) {
             usage.extend(usage_from_line(&value, &project, &session_id));
         }
-    });
-    if !opened {
-        return None;
-    }
+    })?;
     let replay = if with_links {
         replay_path(&links, &usage)
     } else {
         ReplayPath::Linear
     };
-    Some(Session {
+    Ok(Session {
         header,
         usage,
         replay,
@@ -266,6 +264,7 @@ fn usage_from_line(value: &Value, project: &str, session_id: &str) -> Option<Usa
         },
         entry_id: non_empty_str(value.get("id")),
         record: UsageRecord {
+            request_count: 1,
             agent: AGENT.to_string(),
             project: project.to_string(),
             session_id: session_id.to_string(),
@@ -396,13 +395,19 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 /// `parentSession` is absolute or relative to the child's directory.
-fn resolve_parent(parent: &Path, child: &Path) -> Option<PathBuf> {
+fn resolve_parent(parent: &Path, child: &Path) -> std::io::Result<Option<PathBuf>> {
     let candidate = if parent.is_absolute() {
         normalize_path(parent)
+    } else if let Some(dir) = child.parent() {
+        normalize_path(&dir.join(parent))
     } else {
-        normalize_path(&child.parent()?.join(parent))
+        return Ok(None);
     };
-    (candidate.is_file() && !is_subagent_artifact(&candidate)).then_some(candidate)
+    match std::fs::metadata(&candidate) {
+        Ok(meta) => Ok((meta.is_file() && !is_subagent_artifact(&candidate)).then_some(candidate)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn header_is_valid(h: &Header) -> bool {
@@ -412,52 +417,40 @@ fn header_is_valid(h: &Header) -> bool {
 /// ccusage `has_valid_lineage`: every session on the way to the root must
 /// have a well-formed header and a resolvable parent, without cycles.
 /// Returns the resolved parent path when the child's lineage is valid.
-fn valid_parent(child_path: &Path, child_header: &Header) -> Option<PathBuf> {
+fn valid_parent(child_path: &Path, child_header: &Header) -> std::io::Result<Option<PathBuf>> {
     if !header_is_valid(child_header) {
-        return None;
+        return Ok(None);
     }
-    let parent = resolve_parent(child_header.parent_session.as_deref()?, child_path)?;
-    let mut visited: HashSet<PathBuf> = HashSet::new();
-    visited.insert(normalize_path(child_path));
+    let Some(path) = &child_header.parent_session else { return Ok(None) };
+    let Some(parent) = resolve_parent(path, child_path)? else {
+        return Ok(None);
+    };
+    let mut visited = HashSet::from([normalize_path(child_path)]);
     let mut current = parent.clone();
-    loop {
-        if !visited.insert(current.clone()) {
-            return None; // self-reference or cycle
-        }
-        let header = read_header(&current)?;
-        if !header_is_valid(&header) {
-            return None;
-        }
-        match header.parent_session {
-            None => return Some(parent),
-            Some(p) => current = resolve_parent(&p, &current)?,
-        }
+    while visited.insert(current.clone()) {
+        let Some(header) = read_header(&current)?.filter(header_is_valid) else {
+            return Ok(None);
+        };
+        let Some(next) = header.parent_session else { return Ok(Some(parent)) };
+        let Some(path) = resolve_parent(&next, &current)? else { return Ok(None) };
+        current = path;
     }
+    Ok(None)
 }
 
-pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
+pub fn parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
     if is_subagent_artifact(path) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let forked = read_header(path).is_some_and(|h| h.parent_session.is_some());
-    let Some(child) = read_session(path, forked) else {
-        return Vec::new();
-    };
-    let skip = child
-        .header
-        .as_ref()
-        .and_then(|h| Some((valid_parent(path, h)?, h.timestamp?)))
-        .and_then(|(parent_path, fork_ts)| {
-            let parent = read_session(&parent_path, true)?;
-            matching_replay_prefix(&parent, &child, fork_ts)
-        })
-        .unwrap_or(0);
-    child
-        .usage
-        .into_iter()
-        .skip(skip)
-        .map(|u| u.record)
-        .collect()
+    let forked = read_header(path)?.is_some_and(|h| h.parent_session.is_some());
+    let child = read_session(path, forked)?;
+    let mut skip = 0;
+    if let Some(header) = &child.header {
+        if let (Some(parent), Some(ts)) = (valid_parent(path, header)?, header.timestamp) {
+            skip = matching_replay_prefix(&read_session(&parent, true)?, &child, ts).unwrap_or(0);
+        }
+    }
+    Ok(child.usage.into_iter().skip(skip).map(|u| u.record).collect())
 }
 
 #[cfg(test)]
@@ -543,10 +536,10 @@ mod tests {
             ],
         );
 
-        assert_eq!(inputs(&parse_file(&parent)), vec![100, 200, 50]);
+        assert_eq!(inputs(&parse_file(&parent).unwrap()), vec![100, 200, 50]);
         // Only usage at or before the fork timestamp can be a replay.
-        assert_eq!(inputs(&parse_file(&child_a)), vec![50]);
-        let b = parse_file(&child_b);
+        assert_eq!(inputs(&parse_file(&child_a).unwrap()), vec![50]);
+        let b = parse_file(&child_b).unwrap();
         assert_eq!(inputs(&b), vec![200, 70]);
         assert_eq!(b[0].cache_creation_5m, 999);
         let _ = std::fs::remove_dir_all(&root);
@@ -577,7 +570,7 @@ mod tests {
                 linked_usage_line("child-only", Some("copy-z"), "2026-01-03T01:00:00.000Z", 500),
             ],
         );
-        assert_eq!(inputs(&parse_file(&child)), vec![500]);
+        assert_eq!(inputs(&parse_file(&child).unwrap()), vec![500]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -612,7 +605,7 @@ mod tests {
             ],
         );
         for p in [&self_path, &a, &b, &missing] {
-            assert_eq!(parse_file(p).len(), 1, "{}", p.display());
+            assert_eq!(parse_file(p).unwrap().len(), 1, "{}", p.display());
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -631,7 +624,7 @@ mod tests {
             "sessions/project-a/root/subagent-artifacts/run1_agent_0_transcript.jsonl",
             &[usage_line("2026-01-02T10:00:00.000Z", 1, 1, 0, 0)],
         );
-        assert!(parse_file(&artifact).is_empty());
+        assert!(parse_file(&artifact).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -2,7 +2,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value};
 
@@ -26,7 +26,7 @@ const CACHE_FILE: &str = "litellm-pricing.json";
 
 /// Bump whenever the builtin tables below or the cost semantics change:
 /// it feeds the pricing fingerprint, so stored costs get re-priced.
-const RULES_VERSION: u32 = 2;
+const RULES_VERSION: u32 = 3;
 
 /// Per-token rates for one pricing tier. `None` = not published; the
 /// effective rate is then derived (see [`ModelPricing::effective`]).
@@ -41,10 +41,6 @@ pub struct Rates {
 }
 
 impl Rates {
-    fn is_empty(&self) -> bool {
-        *self == Rates::default()
-    }
-
     fn scaled(mut self, mult: f64) -> Self {
         for rate in [
             &mut self.input,
@@ -70,6 +66,26 @@ impl Rates {
             cache_read: self.cache_read.or(other.cache_read),
         }
     }
+
+    fn effective_over(&self, base: EffectiveRates) -> EffectiveRates {
+        let derived = |ratio| self.input.map(|input| input * ratio);
+        EffectiveRates {
+            input: self.input.unwrap_or(base.input),
+            output: self.output.unwrap_or(base.output),
+            cache_write_5m: self
+                .cache_write_5m
+                .or_else(|| derived(1.25))
+                .unwrap_or(base.cache_write_5m),
+            cache_write_1h: self
+                .cache_write_1h
+                .or_else(|| derived(2.0))
+                .unwrap_or(base.cache_write_1h),
+            cache_read: self
+                .cache_read
+                .or_else(|| derived(0.1))
+                .unwrap_or(base.cache_read),
+        }
+    }
 }
 
 /// Fully resolved per-token rates (every gap filled).
@@ -82,7 +98,14 @@ pub struct EffectiveRates {
     pub cache_read: f64,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ContextTier {
+    threshold: u64,
+    rates: Rates,
+    priority: Rates,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModelPricing {
     pub base: Rates,
     /// Long-context tier. When a request's prompt (input + cache writes +
@@ -96,6 +119,7 @@ pub struct ModelPricing {
     /// `*_priority`), standard and long-context.
     pub priority: Rates,
     pub priority_above: Rates,
+    additional_tiers: Option<Arc<[ContextTier]>>,
 }
 
 impl ModelPricing {
@@ -104,62 +128,61 @@ impl ModelPricing {
     /// ccusage uses: 5m write 1.25x input, 1h write 2x, read 0.1x.
     pub fn effective(&self, prompt_tokens: u64) -> EffectiveRates {
         let input = self.base.input.unwrap_or(0.0);
-        let base = EffectiveRates {
+        let mut effective = EffectiveRates {
             input,
             output: self.base.output.unwrap_or(0.0),
             cache_write_5m: self.base.cache_write_5m.unwrap_or(input * 1.25),
             cache_write_1h: self.base.cache_write_1h.unwrap_or(input * 2.0),
             cache_read: self.base.cache_read.unwrap_or(input * 0.1),
         };
-        if self.tier_threshold == 0 || prompt_tokens <= self.tier_threshold || self.above.is_empty()
-        {
-            return base;
+        if self.tier_threshold > 0 && prompt_tokens > self.tier_threshold {
+            effective = self.above.effective_over(effective);
         }
-        let a = &self.above;
-        let derived = |ratio: f64| a.input.map(|i| i * ratio);
-        EffectiveRates {
-            input: a.input.unwrap_or(base.input),
-            output: a.output.unwrap_or(base.output),
-            cache_write_5m: a
-                .cache_write_5m
-                .or_else(|| derived(1.25))
-                .unwrap_or(base.cache_write_5m),
-            cache_write_1h: a
-                .cache_write_1h
-                .or_else(|| derived(2.0))
-                .unwrap_or(base.cache_write_1h),
-            cache_read: a.cache_read.or_else(|| derived(0.1)).unwrap_or(base.cache_read),
+        for tier in self.additional_tiers.as_deref().unwrap_or_default() {
+            if prompt_tokens <= tier.threshold {
+                break;
+            }
+            effective = tier.rates.effective_over(effective);
         }
+        effective
     }
 
     /// Scale every published rate (time-of-day discounts).
-    fn scaled(self, mult: f64) -> Self {
-        Self {
-            base: self.base.scaled(mult),
-            above: self.above.scaled(mult),
-            priority: self.priority.scaled(mult),
-            priority_above: self.priority_above.scaled(mult),
-            ..self
+    fn scaled(mut self, mult: f64) -> Self {
+        self.base = self.base.scaled(mult);
+        self.above = self.above.scaled(mult);
+        self.priority = self.priority.scaled(mult);
+        self.priority_above = self.priority_above.scaled(mult);
+        if let Some(tiers) = &mut self.additional_tiers {
+            for tier in Arc::make_mut(tiers) {
+                tier.rates = tier.rates.scaled(mult);
+                tier.priority = tier.priority.scaled(mult);
+            }
         }
+        self
     }
 
     /// The fast/priority tier as a standard pricing. Vendor-published
     /// priority rates win; anything unpublished is the standard rate
     /// times the vendor's ratio (priority input / input) when known, else
     /// `fallback_mult`.
-    fn fast(self, fallback_mult: f64) -> Self {
+    fn fast(mut self, fallback_mult: f64) -> Self {
         let vendor_mult = match (self.priority.input, self.base.input) {
             (Some(p), Some(b)) if b > 0.0 => Some(p / b),
             _ => None,
         };
         let m = vendor_mult.unwrap_or(fallback_mult);
-        Self {
-            base: self.priority.or(self.base.scaled(m)),
-            above: self.priority_above.or(self.above.scaled(m)),
-            tier_threshold: self.tier_threshold,
-            priority: Rates::default(),
-            priority_above: Rates::default(),
+        self.base = self.priority.or(self.base.scaled(m));
+        self.above = self.priority_above.or(self.above.scaled(m));
+        self.priority = Rates::default();
+        self.priority_above = Rates::default();
+        if let Some(tiers) = &mut self.additional_tiers {
+            for tier in Arc::make_mut(tiers) {
+                tier.rates = tier.priority.or(tier.rates.scaled(m));
+                tier.priority = Rates::default();
+            }
         }
+        self
     }
 
     fn is_free(&self) -> bool {
@@ -171,6 +194,22 @@ impl ModelPricing {
         for r in [&self.base, &self.above, &self.priority, &self.priority_above] {
             for v in [r.input, r.output, r.cache_write_5m, r.cache_write_1h, r.cache_read] {
                 v.map(f64::to_bits).hash(h);
+            }
+        }
+        let tiers = self.additional_tiers.as_deref().unwrap_or_default();
+        tiers.len().hash(h);
+        for tier in tiers {
+            tier.threshold.hash(h);
+            for rates in [&tier.rates, &tier.priority] {
+                for rate in [
+                    rates.input,
+                    rates.output,
+                    rates.cache_write_5m,
+                    rates.cache_write_1h,
+                    rates.cache_read,
+                ] {
+                    rate.map(f64::to_bits).hash(h);
+                }
             }
         }
     }
@@ -244,6 +283,7 @@ const fn per_m(
             cache_write_1h: None,
             cache_read: None,
         },
+        additional_tiers: None,
     }
 }
 
@@ -257,9 +297,20 @@ const fn tiered(
     cache_write_5m: Option<f64>,
     cache_read: Option<f64>,
 ) -> ModelPricing {
-    let above = per_m(input, output, cache_write_5m, cache_read);
     p.tier_threshold = threshold;
-    p.above = above.base;
+    p.above = Rates {
+        input: Some(input / 1e6),
+        output: Some(output / 1e6),
+        cache_write_5m: match cache_write_5m {
+            Some(value) => Some(value / 1e6),
+            None => None,
+        },
+        cache_write_1h: None,
+        cache_read: match cache_read {
+            Some(value) => Some(value / 1e6),
+            None => None,
+        },
+    };
     p
 }
 
@@ -464,7 +515,7 @@ impl PricingMap {
             }
         }
         for (model, pricing) in BUILTIN_PRICING {
-            raw.entry((*model).to_string()).or_insert(*pricing);
+            raw.entry((*model).to_string()).or_insert_with(|| pricing.clone());
         }
         Self::from_entries(raw, fetched_at_ms)
     }
@@ -567,19 +618,19 @@ impl PricingMap {
         if model.is_empty() || model == "<synthetic>" {
             return None;
         }
-        if let Some(hit) = self.memo.lock().ok().and_then(|m| m.get(model).copied()) {
+        if let Some(hit) = self.memo.lock().ok().and_then(|m| m.get(model).cloned()) {
             return hit;
         }
         let found = self.find_uncached(model);
         if let Ok(mut m) = self.memo.lock() {
-            m.insert(model.to_string(), found);
+            m.insert(model.to_string(), found.clone());
         }
         found
     }
 
     fn find_uncached(&self, model: &str) -> Option<ModelPricing> {
         if let Some(&i) = self.by_key.get(model) {
-            return Some(self.entries[i].pricing);
+            return Some(self.entries[i].pricing.clone());
         }
         let cm = canonical(model);
         // Same canonical name: best provider rank, then key order.
@@ -589,7 +640,7 @@ impl PricingMap {
             .filter(|e| e.canon == cm && !e.key.contains(':'))
             .min_by_key(|e| e.rank)
         {
-            return Some(e.pricing);
+            return Some(e.pricing.clone());
         }
         // Catalog key inside the model name (dated / suffixed variants):
         // longest key wins. Free placeholder entries never match loosely.
@@ -601,7 +652,7 @@ impl PricingMap {
             .filter(|e| contains_at_boundary(&cm, &e.canon))
             .min_by_key(|e| (std::cmp::Reverse(e.canon.len()), e.rank))
         {
-            return Some(e.pricing);
+            return Some(e.pricing.clone());
         }
         // Model name inside a catalog key: closest (shortest) key wins.
         self.entries
@@ -609,7 +660,7 @@ impl PricingMap {
             .filter(usable)
             .filter(|e| contains_at_boundary(&e.canon, &cm))
             .min_by_key(|e| (e.canon.len(), e.rank))
-            .map(|e| e.pricing)
+            .map(|e| e.pricing.clone())
     }
 }
 
@@ -629,7 +680,7 @@ fn era_pricing(canon: &str, ts_ms: i64) -> Option<ModelPricing> {
                 .map(|until| ts_ms < until.timestamp_millis())
                 .unwrap_or(false)
         })
-        .map(|era| era.pricing)
+        .map(|era| era.pricing.clone())
 }
 
 /// "gpt-5-6-sol-2026-07-09" / "...-20260709" -> "gpt-5-6-sol".
@@ -690,21 +741,35 @@ fn pricing_from_litellm(obj: &Map<String, Value>) -> Option<ModelPricing> {
     if base.input.is_none() && base.output.is_none() {
         return None;
     }
-    // Long-context tier: the smallest "_above_<N>k_tokens" threshold
-    // published for input or output.
-    let threshold_k = obj
+    let mut thresholds = obj
         .keys()
         .filter_map(|k| {
-            let rest = k
-                .strip_prefix("input_cost_per_token_above_")
-                .or_else(|| k.strip_prefix("output_cost_per_token_above_"))?;
-            rest.strip_suffix("k_tokens")?.parse::<u64>().ok()
+            let key = k.strip_suffix("_priority").unwrap_or(k);
+            [
+                "input_cost_per_token",
+                "output_cost_per_token",
+                "cache_creation_input_token_cost_above_1hr",
+                "cache_creation_input_token_cost",
+                "cache_read_input_token_cost",
+            ]
+            .iter()
+            .find_map(|prefix| {
+                key.strip_prefix(prefix)?
+                    .strip_prefix("_above_")?
+                    .strip_suffix("k_tokens")?
+                    .parse::<u64>()
+                    .ok()
+            })
         })
-        .min();
-    let (tier_threshold, above, priority_above) = match threshold_k {
+        .filter_map(|threshold| threshold.checked_mul(1000))
+        .filter(|threshold| *threshold > 0)
+        .collect::<Vec<_>>();
+    thresholds.sort_unstable();
+    thresholds.dedup();
+    let (tier_threshold, above, priority_above) = match thresholds.first() {
         Some(n) => {
-            let s = format!("_above_{n}k_tokens");
-            (n * 1000, rates(&s), rates(&format!("{s}_priority")))
+            let s = format!("_above_{}k_tokens", n / 1000);
+            (*n, rates(&s), rates(&format!("{s}_priority")))
         }
         None => (0, Rates::default(), Rates::default()),
     };
@@ -712,11 +777,22 @@ fn pricing_from_litellm(obj: &Map<String, Value>) -> Option<ModelPricing> {
         base,
         tier_threshold,
         above,
-        priority: Rates {
-            cache_write_1h: None,
-            ..rates("_priority")
-        },
+        priority: rates("_priority"),
         priority_above,
+        additional_tiers: (thresholds.len() > 1).then(|| {
+            thresholds
+                .into_iter()
+                .skip(1)
+                .map(|threshold| {
+                    let suffix = format!("_above_{}k_tokens", threshold / 1000);
+                    ContextTier {
+                        threshold,
+                        rates: rates(&suffix),
+                        priority: rates(&format!("{suffix}_priority")),
+                    }
+                })
+                .collect()
+        }),
     })
 }
 
@@ -923,6 +999,83 @@ mod tests {
         raw.insert("x".to_string(), per_m(1.0, 3.0, None, None));
         let d = PricingMap::from_entries(raw, None);
         assert_ne!(c.fingerprint(), d.fingerprint());
+    }
+
+    #[test]
+    fn multiple_context_tiers_respect_boundaries_and_priority() {
+        let raw = serde_json::json!({
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+            "input_cost_per_token_above_32k_tokens": 2e-6,
+            "input_cost_per_token_above_128k_tokens": 4e-6,
+            "output_cost_per_token_above_128k_tokens": 8e-6,
+            "cache_read_input_token_cost_above_128k_tokens": 1e-6,
+            "input_cost_per_token_above_128k_tokens_priority": 10e-6
+        });
+        let pricing = pricing_from_litellm(raw.as_object().unwrap()).unwrap();
+        for (prompt, expected) in [
+            (0, 1.0),
+            (32_000, 1.0),
+            (32_001, 2.0),
+            (128_000, 2.0),
+            (128_001, 4.0),
+            (200_000, 4.0),
+        ] {
+            assert_eq!(per_1m(pricing.effective(prompt).input), expected);
+        }
+        assert_eq!(per_1m(pricing.effective(200_000).cache_read), 1.0);
+        assert_eq!(per_1m(pricing.clone().scaled(0.5).effective(200_000).input), 2.0);
+        let fast = pricing.fast(2.0);
+        assert_eq!(per_1m(fast.effective(200_000).input), 10.0);
+        assert_eq!(per_1m(fast.effective(200_000).output), 16.0);
+    }
+
+    #[test]
+    fn fingerprint_tracks_highest_context_tier() {
+        let pricing = PricingMap::load(None);
+        let mut entries = pricing
+            .entries
+            .iter()
+            .map(|entry| (entry.key.clone(), entry.pricing.clone()))
+            .collect::<HashMap<_, _>>();
+        let tiers = entries
+            .get_mut("openrouter/qwen/qwen3-coder-plus")
+            .unwrap()
+            .additional_tiers
+            .as_mut()
+            .unwrap();
+        let tier = Arc::make_mut(tiers).last_mut().unwrap();
+        tier.rates.input = Some(2e-6);
+        let changed = PricingMap::from_entries(entries, None);
+        assert_ne!(pricing.fingerprint(), changed.fingerprint());
+    }
+
+    #[test]
+    fn cache_only_context_tiers_and_priority_are_fingerprinted() {
+        let raw = serde_json::json!({
+            "sample": {
+                "input_cost_per_token": 2e-6,
+                "output_cost_per_token": 4e-6,
+                "cache_read_input_token_cost": 0.5e-6,
+                "cache_read_input_token_cost_above_32k_tokens": 1e-6,
+                "cache_creation_input_token_cost_above_1hr_above_128k_tokens": 8e-6,
+                "cache_read_input_token_cost_above_128k_tokens_priority": 3e-6
+            }
+        });
+        let original = PricingMap::from_entries(parse_litellm(&raw.to_string()), None);
+        let pricing = original.resolve("sample").unwrap();
+        assert_eq!(pricing.effective(32_000).cache_read, 0.5e-6);
+        assert_eq!(pricing.effective(32_001).cache_read, 1e-6);
+        assert_eq!(pricing.effective(128_001).input, 2e-6);
+        assert_eq!(pricing.effective(128_001).cache_read, 1e-6);
+        assert_eq!(pricing.effective(128_001).cache_write_1h, 8e-6);
+        assert_eq!(pricing.fast(2.0).effective(128_001).cache_read, 3e-6);
+
+        let mut changed = raw;
+        changed["sample"]["cache_creation_input_token_cost_above_1hr_above_128k_tokens"] =
+            serde_json::json!(9e-6);
+        let updated = PricingMap::from_entries(parse_litellm(&changed.to_string()), None);
+        assert_ne!(original.fingerprint(), updated.fingerprint());
     }
 
     #[test]

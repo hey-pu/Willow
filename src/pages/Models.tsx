@@ -12,10 +12,11 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Skeleton } from "@/components/ui/skeleton";
-import { DistributionPie, modelPie } from "@/components/charts";
+import { DistributionPie } from "@/components/charts";
 import { LoadError } from "@/components/LoadError";
 import { UnpricedBadge } from "@/components/UnpricedBadge";
 import { useI18n } from "@/lib/i18n";
+import { modelDistribution } from "@/lib/modelDistribution";
 
 export function ModelsPage({
   params,
@@ -42,12 +43,14 @@ export function ModelsPage({
     };
   }, [params.sinceMs, params.untilMs, params.costMode, refreshKey, attempt]);
 
-  // Both pies take the same top-8 (cost order) so a model keeps one
-  // color across them; slices are keyed by full model id.
-  const costPie = useMemo(() => modelPie(models ?? [], "cost", 8), [models]);
+  const other = t("chart.other");
+  const costPie = useMemo(
+    () => modelDistribution(models ?? [], "cost", other),
+    [models, other],
+  );
   const tokenPie = useMemo(
-    () => modelPie(models ?? [], "totalTokens", 8),
-    [models],
+    () => modelDistribution(models ?? [], "totalTokens", other),
+    [models, other],
   );
 
   if (error) {

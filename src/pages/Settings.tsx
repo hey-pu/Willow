@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import {
   AlertTriangle,
   ChevronDown,
@@ -77,7 +76,10 @@ export function SettingsPage({
   const [qoderCnRecording, setQoderCnRecording] = useState(false);
   const [qoderChanged, setQoderChanged] = useState(false);
   const [trayMode, setTrayMode] = useState<TrayMode>("cost");
-  const [autostart, setAutostart] = useState(false);
+  const [autostart, setAutostart] = useState<boolean | null>(null);
+  const [autostartSaving, setAutostartSaving] = useState(false);
+  const [autostartReadError, setAutostartReadError] = useState(false);
+  const autostartRequest = useRef<{ saving: boolean } | null>(null);
   const [showInactive, setShowInactive] = useState(false);
   // Notch companion bar: the position picker only appears on notched
   // MacBooks. The backend enforces exclusivity (no menu-bar title while
@@ -132,11 +134,6 @@ export function SettingsPage({
         if (isTrayMode(tray)) setTrayMode(tray);
       })
       .catch((e) => console.error("reading display settings failed:", e));
-    if (IN_TAURI) {
-      isEnabled()
-        .then((on) => !cancelled && setAutostart(on))
-        .catch((e) => console.error("autostart query failed:", e));
-    }
     // Displays come and go (clamshell, external monitor): follow them.
     const unlistenNotch = onEvent<NotchInfo>("notch-info-changed", (e) =>
       setNotchSupported(e.payload.hasNotch),
@@ -144,6 +141,33 @@ export function SettingsPage({
     return () => {
       cancelled = true;
       unlistenNotch.then((fn) => fn());
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!IN_TAURI) return;
+    const read = () => {
+      if (autostartRequest.current?.saving) return;
+      const request = { saving: false };
+      autostartRequest.current = request;
+      api.getAutostart()
+        .then((enabled) => {
+          if (autostartRequest.current !== request) return;
+          setAutostart(enabled);
+          setAutostartReadError(false);
+        })
+        .catch((error) => {
+          if (autostartRequest.current !== request) return;
+          console.error("autostart query failed:", error);
+          setAutostart(null);
+          setAutostartReadError(true);
+        });
+    };
+    read();
+    window.addEventListener("focus", read);
+    return () => {
+      autostartRequest.current = null;
+      window.removeEventListener("focus", read);
     };
   }, []);
 
@@ -239,16 +263,20 @@ export function SettingsPage({
   };
 
   const toggleAutostart = async () => {
+    if (!IN_TAURI || autostart === null || autostartRequest.current?.saving) return;
+    const request = { saving: true };
+    autostartRequest.current = request;
+    setAutostartSaving(true);
     try {
-      if (autostart) {
-        await disable();
-        setAutostart(false);
-      } else {
-        await enable();
-        setAutostart(true);
+      const enabled = await api.setAutostart(!autostart);
+      if (autostartRequest.current === request) setAutostart(enabled);
+    } catch (error) {
+      if (autostartRequest.current === request) failSave("autostart toggle", error);
+    } finally {
+      if (autostartRequest.current === request) {
+        autostartRequest.current = null;
+        setAutostartSaving(false);
       }
-    } catch (e) {
-      failSave("autostart toggle", e);
     }
   };
 
@@ -341,16 +369,23 @@ export function SettingsPage({
                 >
                   {t("settings.autostartDesc")}
                 </div>
+                {autostartReadError && (
+                  <div role="status" className="mt-1 flex items-center gap-1 text-xs text-muted-foreground">
+                    <AlertTriangle className="h-3.5 w-3.5" />
+                    {t("common.loadFailed")}
+                  </div>
+                )}
               </div>
               <button
                 type="button"
                 onClick={toggleAutostart}
+                disabled={!IN_TAURI || autostart === null || autostartSaving}
                 className={cn(
-                  "relative h-6 w-11 shrink-0 rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+                  "relative h-6 w-11 shrink-0 rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:opacity-60",
                   autostart ? "bg-primary" : "bg-muted",
                 )}
                 role="switch"
-                aria-checked={autostart}
+                aria-checked={autostart ?? false}
                 aria-labelledby="autostart-label"
                 aria-describedby="autostart-desc"
               >

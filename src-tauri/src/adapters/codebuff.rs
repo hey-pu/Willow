@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::adapters::util;
+use crate::adapters::ParseResult;
 use crate::types::UsageRecord;
 
 pub const AGENT: &str = "codebuff";
@@ -167,12 +168,10 @@ fn ts_from_chat_id(chat_id: &str) -> Option<i64> {
     util::parse_rfc3339_ms(&fixed)
 }
 
-pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(Value::Array(messages)) = serde_json::from_str::<Value>(&content) else {
-        return Vec::new();
+pub fn parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
+    let content = std::fs::read_to_string(path)?;
+    let Value::Array(messages) = serde_json::from_str::<Value>(&content)? else {
+        return Ok(Vec::new());
     };
 
     // sessions are {channel}/{project}/{chat_id} from the path:
@@ -240,6 +239,7 @@ pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
             ),
         };
         records.push(UsageRecord {
+            request_count: 1,
             agent: AGENT.to_string(),
             project: "Codebuff".to_string(),
             session_id: session_id.clone(),
@@ -254,7 +254,7 @@ pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
             dedup_key: Some(dedup_key),
         });
     }
-    records
+    Ok(records)
 }
 
 #[cfg(test)]

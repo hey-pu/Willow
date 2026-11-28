@@ -95,12 +95,16 @@ const en = {
   "chart.output": "Output",
   "chart.cacheRead": "Cache Read",
   "chart.cacheWrite": "Cache Write",
+  "chart.other": "Other",
 
   // Sessions
   "sessions.title": "Sessions",
   "sessions.empty": "No sessions in this period",
+  "sessions.noMatches": "No matching sessions",
   "sessions.search": "Search project / session / model…",
   "sessions.allAgents": "All",
+  "sessions.loadMore": "Load more",
+  "sessions.loading": "Loading sessions…",
 
   // Models
   "models.costDist": "Cost Distribution",
@@ -325,11 +329,15 @@ const zh: Record<keyof typeof en, string> = {
   "chart.output": "输出",
   "chart.cacheRead": "缓存读取",
   "chart.cacheWrite": "缓存写入",
+  "chart.other": "其他",
 
   "sessions.title": "会话",
   "sessions.empty": "该时间段内暂无会话",
+  "sessions.noMatches": "暂无符合条件的会话",
   "sessions.search": "搜索项目 / 会话 / 模型…",
   "sessions.allAgents": "全部",
+  "sessions.loadMore": "加载更多",
+  "sessions.loading": "正在加载会话…",
 
   "models.costDist": "成本分布",
   "models.tokenDist": "Token 分布",

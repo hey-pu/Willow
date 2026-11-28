@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::adapters::util;
+use crate::adapters::ParseResult;
 use crate::types::UsageRecord;
 
 pub const IDE_AGENT: &str = "qoder-ide";
@@ -68,11 +69,11 @@ pub fn cn_collect_files() -> Vec<PathBuf> {
     paths
 }
 
-pub fn ide_parse_file(path: &Path) -> Vec<UsageRecord> {
+pub fn ide_parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
     parse_sqlite(path, IDE_AGENT)
 }
 
-pub fn cn_parse_file(path: &Path) -> Vec<UsageRecord> {
+pub fn cn_parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
     if path.extension().is_some_and(|ext| ext == "jsonl") {
         parse_cn_jsonl(path)
     } else {
@@ -94,6 +95,7 @@ fn record(agent: &str, project: String, session: String, request: &str, ts: i64,
         return None;
     }
     Some(UsageRecord {
+        request_count: 1,
         agent: agent.to_string(),
         project,
         session_id: session,
@@ -109,27 +111,32 @@ fn record(agent: &str, project: String, session: String, request: &str, ts: i64,
     })
 }
 
-fn parse_sqlite(path: &Path, agent: &str) -> Vec<UsageRecord> {
-    let Some(conn) = util::open_readonly_db(path) else { return Vec::new() };
-    if !util::table_exists(&conn, "chat_message") || !util::table_exists(&conn, "chat_session") { return Vec::new() }
-    let Ok(mut stmt) = conn.prepare("SELECT m.request_id, m.session_id, m.token_info, m.model_info, m.gmt_create, s.project_name, s.project_uri FROM chat_message m LEFT JOIN chat_session s ON s.session_id = m.session_id WHERE m.role='assistant' AND m.token_info IS NOT NULL") else { return Vec::new() };
-    let Ok(rows) = stmt.query_map([], |row| Ok((
+fn parse_sqlite(path: &Path, agent: &str) -> ParseResult<Vec<UsageRecord>> {
+    let conn = util::open_readonly_db(path)?;
+    let mut stmt = conn.prepare("SELECT m.request_id, m.session_id, m.token_info, m.model_info, m.gmt_create, s.project_name, s.project_uri FROM chat_message m LEFT JOIN chat_session s ON s.session_id = m.session_id WHERE m.role='assistant' AND m.token_info IS NOT NULL")?;
+    let rows = stmt.query_map([], |row| Ok((
         row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?,
         row.get::<_, Option<String>>(3)?, row.get::<_, i64>(4)?, row.get::<_, Option<String>>(5)?, row.get::<_, Option<String>>(6)?,
-    ))) else { return Vec::new() };
-    rows.flatten().filter_map(|(request, session, token_info, model_info, ts, project, project_uri)| {
-        let usage: Value = serde_json::from_str(&token_info).ok()?;
-        if !valid_row(&usage) { return None; }
+    )))?;
+    let mut records = Vec::new();
+    for row in rows {
+        let (request, session, token_info, model_info, ts, project, project_uri) = row?;
+        let (Some(session), Some(request)) = (session, request) else { continue };
+        let Ok(usage) = serde_json::from_str::<Value>(&token_info) else { continue };
+        if !valid_row(&usage) { continue; }
         let model: Value = serde_json::from_str(model_info.as_deref().unwrap_or("{}")).unwrap_or(Value::Null);
         let model = util::get_str(&model, &["model_key"]).unwrap_or("qoder-auto");
-        record(agent, project.or(project_uri).filter(|s| !s.is_empty()).unwrap_or_else(|| "Qoder".into()), session?, request.as_deref()?, util::smart_unit_ms(ts), model,
+        if let Some(rec) = record(agent, project.or(project_uri).filter(|s| !s.is_empty()).unwrap_or_else(|| "Qoder".into()), session, &request, util::smart_unit_ms(ts), model,
             lenient_u64(&usage, &["prompt_tokens", "input_tokens"]), lenient_u64(&usage, &["completion_tokens", "output_tokens"]),
-            lenient_u64(&usage, &["cached_tokens", "cache_read_input_tokens"]), util::get_u64(&usage, "cache_creation_input_tokens"))
-    }).collect()
+            lenient_u64(&usage, &["cached_tokens", "cache_read_input_tokens"]), util::get_u64(&usage, "cache_creation_input_tokens")) {
+            records.push(rec);
+        }
+    }
+    Ok(records)
 }
 
-fn parse_cn_jsonl(path: &Path) -> Vec<UsageRecord> {
-    let Ok(content) = std::fs::read_to_string(path) else { return Vec::new() };
+fn parse_cn_jsonl(path: &Path) -> ParseResult<Vec<UsageRecord>> {
+    let content = std::fs::read_to_string(path)?;
     let fallback = util::mtime_ms(path);
     let mut out = Vec::new();
     for line in content.lines() {
@@ -147,7 +154,7 @@ fn parse_cn_jsonl(path: &Path) -> Vec<UsageRecord> {
             util::get_u64(usage,"input_tokens"), util::get_u64(usage,"output_tokens"),
             util::get_u64(usage,"cache_read_input_tokens"), util::get_u64(usage,"cache_creation_input_tokens")) { out.push(item); }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -162,7 +169,7 @@ mod tests {
             "{\"type\":\"assistant\",\"timestamp\":\"2026-11-17T10:00:00Z\",\"sessionId\":\"s1\",\"model\":\"auto\",\"message\":{\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"credits\":1}}}\n",
             "{\"type\":\"assistant\",\"timestamp\":\"2026-11-17T10:01:00Z\",\"sessionId\":\"s1\",\"model\":\"byok\",\"message\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":10,\"cache_read_input_tokens\":60,\"request_id\":\"r1\"}}}\n"
         )).unwrap();
-        let rows=cn_parse_file(&path);
+        let rows=cn_parse_file(&path).unwrap();
         assert_eq!(rows.len(),1);
         assert_eq!((rows[0].input_tokens,rows[0].cache_read_tokens,rows[0].output_tokens),(40,60,10));
     }

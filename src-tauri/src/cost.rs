@@ -76,6 +76,30 @@ mod tests {
     use crate::pricing::PricingMap;
 
     #[test]
+    fn qwen_200k_prompt_uses_the_128k_tier() {
+        let prices = PricingMap::load(None);
+        let model = prices.resolve("openrouter/qwen/qwen3-coder-plus").unwrap();
+        let tokens = TokenCounts {
+            input: 200_000,
+            ..Default::default()
+        };
+        assert!((calculate_cost(tokens, &model) - 0.390).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cache_tokens_can_cross_the_highest_context_tier() {
+        let prices = PricingMap::load(None);
+        let model = prices.resolve("openrouter/qwen/qwen3-coder-plus").unwrap();
+        let tokens = TokenCounts {
+            input: 120_000,
+            cache_read: 80_000,
+            ..Default::default()
+        };
+        let expected = 120_000.0 * 1.95e-6 + 80_000.0 * 3.9e-7;
+        assert!((calculate_cost(tokens, &model) - expected).abs() < 1e-9);
+    }
+
+    #[test]
     fn whole_request_bills_at_long_context_rate() {
         let map = PricingMap::load(None);
         let p = map.resolve("gpt-6.1-sol").unwrap();

@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::adapters::util;
+use crate::adapters::ParseResult;
 use crate::types::UsageRecord;
 
 pub const AGENT: &str = "goose";
@@ -80,22 +81,18 @@ fn parse_created_at_text(s: &str) -> Option<i64> {
     None
 }
 
-pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
-    let Some(conn) = util::open_readonly_db(path) else {
-        return Vec::new();
-    };
-    let Ok(mut stmt) = conn.prepare(
+pub fn parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
+    let conn = util::open_readonly_db(path)?;
+    let mut stmt = conn.prepare(
         "SELECT id, model_config_json, provider_name, created_at,
                 total_tokens, input_tokens, output_tokens,
                 accumulated_total_tokens, accumulated_input_tokens, accumulated_output_tokens
          FROM sessions
          WHERE model_config_json IS NOT NULL AND TRIM(model_config_json) != ''",
-    ) else {
-        return Vec::new();
-    };
+    )?;
 
     let positive = |v: Option<i64>| v.filter(|n| *n > 0).map(|n| util::clamp_tokens(n as u64));
-    let Ok(rows) = stmt.query_map([], |row| {
+    let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
@@ -108,14 +105,12 @@ pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
             row.get::<_, Option<i64>>(8)?,
             row.get::<_, Option<i64>>(9)?,
         ))
-    }) else {
-        return Vec::new();
-    };
+    })?;
 
     let mut records = Vec::new();
-    for row in rows.flatten() {
+    for row in rows {
         let (id, model_json, _provider, created_at, total, input, output, acc_total, acc_in, acc_out) =
-            row;
+            row?;
         if id.trim().is_empty() {
             continue;
         }
@@ -146,6 +141,7 @@ pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
             continue;
         };
         records.push(UsageRecord {
+            request_count: 1,
             agent: AGENT.to_string(),
             project: "Goose".to_string(),
             session_id: id.clone(),
@@ -160,7 +156,7 @@ pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
             dedup_key: Some(format!("goose:{id}")),
         });
     }
-    records
+    Ok(records)
 }
 
 #[cfg(test)]
@@ -208,7 +204,7 @@ mod tests {
         )
         .unwrap();
         drop(db);
-        let records = parse_file(&path);
+        let records = parse_file(&path).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].input_tokens, 100);
         // total - (input + output) bills as output.

@@ -25,17 +25,14 @@ import {
 } from "@/lib/format";
 import { startOfMonth } from "@/lib/dates";
 import { useI18n } from "@/lib/i18n";
+import { modelDistribution } from "@/lib/modelDistribution";
 import { useSubscriptions } from "@/lib/subscriptions";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { LoadError } from "@/components/LoadError";
 import { StatCard } from "@/components/StatCard";
 import { RoiCard } from "@/components/RoiCard";
-import {
-  CostTrendChart,
-  DistributionPie,
-  modelPie as buildModelPie,
-} from "@/components/charts";
+import { CostTrendChart, DistributionPie } from "@/components/charts";
 
 interface OverviewLoad {
   /** Which query these rows answer (see `queryKey`). */
@@ -117,9 +114,10 @@ export function OverviewPage({
 
   // Stable references so DistributionPie's internal memo isn't defeated
   // by a fresh array on every unrelated re-render.
+  const other = t("chart.other");
   const modelPie = useMemo(
-    () => buildModelPie(current?.models ?? [], "cost", 6),
-    [current],
+    () => modelDistribution(current?.models ?? [], "cost", other, 6),
+    [current, other],
   );
   const agentPie = useMemo(
     () =>

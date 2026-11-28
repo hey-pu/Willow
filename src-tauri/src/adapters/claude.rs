@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::{jsonl, AppendParse};
+use crate::adapters::ParseResult;
 use crate::types::UsageRecord;
 
 pub const AGENT: &str = "claude-code";
@@ -123,12 +124,12 @@ struct ParseState {
 
 /// Parse one JSONL file into normalized usage records.
 /// Skips lines without usage data, synthetic models, and API error messages.
-pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
-    parse_append(path, 0, None).records
+pub fn parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
+    Ok(parse_append(path, 0, None)?.records)
 }
 
 /// Incremental parse from byte `offset` (see [`AppendParse`]).
-pub fn parse_append(path: &Path, offset: u64, state: Option<&str>) -> AppendParse {
+pub fn parse_append(path: &Path, offset: u64, state: Option<&str>) -> ParseResult<AppendParse> {
     let mut st: ParseState = state
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
@@ -149,12 +150,12 @@ pub fn parse_append(path: &Path, offset: u64, state: Option<&str>) -> AppendPars
         if let Some(rec) = parse_line(line, st, &file_session, &path_project) {
             records.push(rec);
         }
-    });
-    AppendParse {
+    })?;
+    Ok(AppendParse {
         records,
-        offset: end.unwrap_or(offset),
-        state: serde_json::to_string(&st).ok(),
-    }
+        offset: end,
+        state: Some(serde_json::to_string(&st)?),
+    })
 }
 
 fn parse_line(
@@ -201,6 +202,7 @@ fn parse_line(
         .map(|mid| format!("{}:{}", mid, raw.request_id.as_deref().unwrap_or("")));
 
     Some(UsageRecord {
+        request_count: 1,
         agent: AGENT.to_string(),
         project: st.project.clone().unwrap_or_else(|| path_project.to_string()),
         session_id: raw.session_id.unwrap_or_else(|| file_session.to_string()),

@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::adapters::util;
+use crate::adapters::ParseResult;
 use crate::types::UsageRecord;
 
 pub const AGENT: &str = "hermes";
@@ -36,19 +37,15 @@ pub fn collect_files() -> Vec<PathBuf> {
     db_paths()
 }
 
-pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
-    let Some(conn) = util::open_readonly_db(path) else {
-        return Vec::new();
-    };
-    let Ok(mut stmt) = conn.prepare(
+pub fn parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
+    let conn = util::open_readonly_db(path)?;
+    let mut stmt = conn.prepare(
         "SELECT id, model, started_at, input_tokens, output_tokens,
                 cache_read_tokens, cache_write_tokens, reasoning_tokens,
                 estimated_cost_usd, actual_cost_usd
          FROM sessions
          WHERE model IS NOT NULL AND TRIM(model) != ''",
-    ) else {
-        return Vec::new();
-    };
+    )?;
 
     // Columns may be INTEGER or REAL; read leniently.
     let lenient_u64 = |row: &rusqlite::Row, idx: usize| -> u64 {
@@ -67,7 +64,7 @@ pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
         util::clamp_tokens(n)
     };
 
-    let Ok(rows) = stmt.query_map([], |row| {
+    let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
@@ -80,14 +77,12 @@ pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
             row.get::<_, Option<f64>>(8)?,
             row.get::<_, Option<f64>>(9)?,
         ))
-    }) else {
-        return Vec::new();
-    };
+    })?;
 
     let mut records = Vec::new();
-    for row in rows.flatten() {
+    for row in rows {
         let (id, model, started_at, input, output, cache_read, cache_write, reasoning, est, actual) =
-            row;
+            row?;
         if id.trim().is_empty() {
             continue;
         }
@@ -104,6 +99,7 @@ pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
             .map(|t| util::smart_unit_ms(t as i64))
             .unwrap_or_else(|| util::mtime_ms(path));
         records.push(UsageRecord {
+            request_count: 1,
             agent: AGENT.to_string(),
             project: "Hermes".to_string(),
             session_id: id.clone(),
@@ -118,7 +114,7 @@ pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
             dedup_key: Some(format!("hermes:{id}")),
         });
     }
-    records
+    Ok(records)
 }
 
 #[cfg(test)]
@@ -139,7 +135,7 @@ mod tests {
         )
         .unwrap();
         drop(db);
-        let records = parse_file(&path);
+        let records = parse_file(&path).unwrap();
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].model, "gpt-5");
         assert_eq!(records[0].output_tokens, 42);

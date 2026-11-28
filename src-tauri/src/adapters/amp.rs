@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::adapters::util;
+use crate::adapters::ParseResult;
 use crate::types::UsageRecord;
 
 pub const AGENT: &str = "amp";
@@ -32,13 +33,9 @@ pub fn collect_files() -> Vec<PathBuf> {
     files
 }
 
-pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&content) else {
-        return Vec::new();
-    };
+pub fn parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
+    let content = std::fs::read_to_string(path)?;
+    let value = serde_json::from_str::<Value>(&content)?;
     let thread_id = util::get_str(&value, &["id"])
         .map(str::to_string)
         .unwrap_or_else(|| {
@@ -52,9 +49,9 @@ pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
         .and_then(|l| l.get("events"))
         .and_then(Value::as_array)
     {
-        parse_ledger(&value, events, &thread_id)
+        Ok(parse_ledger(&value, events, &thread_id))
     } else {
-        parse_messages(&value, &thread_id)
+        Ok(parse_messages(&value, &thread_id))
     }
 }
 
@@ -197,6 +194,7 @@ fn record(
         source_id.as_deref().unwrap_or("")
     );
     UsageRecord {
+        request_count: 1,
         agent: AGENT.to_string(),
         project: "Amp".to_string(),
         session_id: thread_id.to_string(),

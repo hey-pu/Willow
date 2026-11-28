@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::adapters::util;
+use crate::adapters::ParseResult;
 use crate::types::UsageRecord;
 
 pub const AGENT: &str = "workbuddy";
@@ -25,8 +26,8 @@ pub fn collect_files() -> Vec<PathBuf> {
     files.sort(); files.dedup(); files
 }
 
-pub fn parse_file(path:&Path)->Vec<UsageRecord>{
-    let Ok(content)=std::fs::read_to_string(path) else {return Vec::new()};
+pub fn parse_file(path:&Path)->ParseResult<Vec<UsageRecord>>{
+    let content = std::fs::read_to_string(path)?;
     let fallback=util::mtime_ms(path);
     let mut records=Vec::new();
     for line in content.lines(){
@@ -57,12 +58,13 @@ pub fn parse_file(path:&Path)->Vec<UsageRecord>{
         let cached=util::get_u64(usage,"cache_read_input_tokens").min(input);
         let cache_write=util::get_u64(usage,"cache_creation_input_tokens");
         records.push(UsageRecord{
+            request_count: 1,
             agent:AGENT.to_string(),project,session_id:session.to_string(),timestamp_ms:ts,model:model.to_string(),
             input_tokens:input.saturating_sub(cached),output_tokens:output,cache_creation_5m:cache_write,
             cache_creation_1h:0,cache_read_tokens:cached,cost_usd:None,dedup_key:Some(format!("workbuddy:{session}:{id}")),
         });
     }
-    records
+    Ok(records)
 }
 
 #[cfg(test)]
@@ -76,6 +78,6 @@ mod tests{
             "{\"type\":\"function_call\",\"providerData\":{\"usage\":{\"inputTokens\":800}}}\n",
             "{\"type\":\"message\",\"role\":\"assistant\",\"id\":\"m0\",\"message\":{\"id\":\"m0\",\"sessionId\":\"s1\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n"
         )).unwrap();
-        let rows=parse_file(&path);assert_eq!(rows.len(),1);assert_eq!((rows[0].input_tokens,rows[0].output_tokens,rows[0].cache_read_tokens),(75,12,25));assert_eq!(rows[0].dedup_key.as_deref(),Some("workbuddy:s1:m1"));
+        let rows=parse_file(&path).unwrap();assert_eq!(rows.len(),1);assert_eq!((rows[0].input_tokens,rows[0].output_tokens,rows[0].cache_read_tokens),(75,12,25));assert_eq!(rows[0].dedup_key.as_deref(),Some("workbuddy:s1:m1"));
     }
 }

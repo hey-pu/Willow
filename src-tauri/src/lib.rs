@@ -15,6 +15,8 @@ mod migration;
 mod token_units;
 mod updates;
 #[cfg(windows)]
+mod windows_autostart;
+#[cfg(windows)]
 mod windows_widget;
 use token_units::TokenUnit;
 
@@ -113,6 +115,7 @@ struct PricingRuntime {
 
 struct AppState {
     conn: Mutex<rusqlite::Connection>,
+    active_blocks: Mutex<aggregate::ActiveBlockCache>,
     /// Swapped wholesale on refresh; scans hold their own `Arc`, so
     /// queries never wait for a scan to finish.
     pricing: RwLock<Arc<PricingMap>>,
@@ -650,6 +653,76 @@ fn get_projects(
 }
 
 #[tauri::command(async)]
+fn get_sessions_page(
+    state: tauri::State<AppState>,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+    cost_mode: Option<String>,
+    search: Option<String>,
+    agent: Option<String>,
+    limit: Option<i64>,
+    cursor: Option<aggregate::SessionCursor>,
+) -> Result<aggregate::SessionPage, String> {
+    aggregate::sessions_page(
+        &lock(&state.conn),
+        since_ms,
+        until_ms,
+        parse_mode(cost_mode),
+        search.as_deref(),
+        agent.as_deref(),
+        limit.unwrap_or(50),
+        cursor.as_ref(),
+    )
+}
+
+#[tauri::command(async)]
+fn get_active_block(
+    state: tauri::State<AppState>,
+    cost_mode: Option<String>,
+) -> Result<Option<aggregate::Block>, String> {
+    let mut cache = lock(&state.active_blocks);
+    let conn = lock(&state.conn);
+    cache.get(
+        &conn,
+        parse_mode(cost_mode),
+        chrono::Utc::now().timestamp_millis(),
+    )
+}
+
+#[tauri::command]
+fn get_autostart(app: AppHandle) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        windows_autostart::status(&app.package_info().name)
+    }
+    #[cfg(not(windows))]
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        app.autolaunch().is_enabled().map_err(|error| error.to_string())
+    }
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        windows_autostart::set_enabled(&app.package_info().name, enabled)
+    }
+    #[cfg(not(windows))]
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        let manager = app.autolaunch();
+        if enabled {
+            manager.enable()
+        } else {
+            manager.disable()
+        }
+        .map_err(|error| error.to_string())?;
+        manager.is_enabled().map_err(|error| error.to_string())
+    }
+}
+
+#[tauri::command(async)]
 fn get_blocks(
     state: tauri::State<AppState>,
     since_ms: Option<i64>,
@@ -949,16 +1022,22 @@ fn show_migration_error(error: &str) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(not(windows))]
+    let builder = builder.plugin(tauri_plugin_autostart::init(
+        tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+        None,
+    ));
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_positioner::init())
-        .plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
-        ))
         .setup(|app| {
             #[cfg(windows)]
             app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
+            #[cfg(all(windows, not(debug_assertions)))]
+            if let Err(error) = windows_autostart::repair(&app.package_info().name) {
+                eprintln!("Could not repair Willow launch at login: {error}");
+            }
             let data_dir = app
                 .path()
                 .app_data_dir()
@@ -995,6 +1074,7 @@ pub fn run() {
             let notch_info = NotchInfo::default();
             app.manage(AppState {
                 conn: Mutex::new(conn),
+                active_blocks: Mutex::new(aggregate::ActiveBlockCache::default()),
                 pricing: RwLock::new(Arc::new(pricing)),
                 pricing_rt: Mutex::new(PricingRuntime::default()),
                 cache_dir: data_dir,
@@ -1051,6 +1131,10 @@ pub fn run() {
             get_hourly,
             get_models,
             get_sessions,
+            get_sessions_page,
+            get_active_block,
+            get_autostart,
+            set_autostart,
             get_projects,
             get_blocks,
             get_sources,

@@ -11,11 +11,16 @@ import type {
   Overview,
   PricingStatus,
   ProjectRow,
+  QueryParams,
   ScanStats,
+  SessionCursor,
   SessionRow,
+  SessionsPageData,
+  SessionsPageQuery,
   SourceInfo,
 } from "./api";
-import { startOfToday } from "./dates";
+import { blockLookbackSinceMs, pickActiveBlock } from "./blocks";
+import { startOfDay, startOfToday } from "./dates";
 import { agentLabel } from "./format";
 
 /** Small LCG; stable across reloads for a given seed. */
@@ -54,8 +59,6 @@ const PROJECTS = [
   "blog-astro",
   "infra-scripts",
 ];
-
-const DAY = 86_400_000;
 
 function fmtDate(ms: number): string {
   const d = new Date(ms);
@@ -226,29 +229,148 @@ function models(rows: DailyRow[]): ModelRow[] {
   return [...acc.values()].sort((a, b) => b.cost - a.cost);
 }
 
-function sessions(args?: Record<string, unknown>): SessionRow[] {
+interface MockSession {
+  agent: string;
+  sessionId: string;
+  project: string;
+  usage: { timestamp: number; row: ModelRow }[];
+}
+
+function sessionFixtures(now = new Date()): MockSession[] {
   const rnd = makeRng(777);
-  const sinceMs = (args?.sinceMs as number | undefined) ?? 0;
-  const now = Date.now();
-  const out: SessionRow[] = [];
-  for (let i = 0; i < 24; i++) {
+  const usage = (timestamp: number, model: string, cost: number) => {
+    const { date: _date, agent: _agent, ...counts } = fill(emptyRow("", ""), cost, rnd);
+    const priced = !UNPRICED.has(model);
+    return { timestamp, row: { ...counts, model, priced, cost: priced ? cost : 0 } };
+  };
+  const today = startOfToday(now);
+  const rows: MockSession[] = [
+    {
+      agent: "claude-code",
+      sessionId: "fixture-midnight",
+      project: "Willow",
+      usage: [
+        usage(today - 60_000, "claude-sonnet-4-5-20250929", 2),
+        usage(today, "claude-sonnet-4-5-20250929", 3),
+      ],
+    },
+    {
+      agent: "fixture-archive",
+      sessionId: "fixture-oldest-%_target",
+      project: "archive-%_project",
+      usage: [
+        usage(startOfDay(27, now), "archive-%_model", 2),
+        usage(startOfDay(27, now), "archive-companion", 3),
+      ],
+    },
+  ];
+  for (let i = 0; i < 303; i++) {
     const agent = AGENTS[i % AGENTS.length];
-    const lastTs = now - Math.round(rnd() * 28 * DAY);
-    if (lastTs < sinceMs) continue;
+    // Share timestamps across agents and sessions to exercise cursor ties.
+    const timestamp = startOfDay(1 + Math.floor(i / 12), now);
     const cost = AGENT_SCALE[agent] * (0.1 + rnd() * 0.9);
-    out.push({
-      sessionId: `${agent.slice(0, 2)}-${(rnd() * 0xffffff) .toString(16).slice(0, 6)}${i}`,
+    rows.push({
       agent,
+      sessionId: `${agent.slice(0, 2)}-${i.toString(16).padStart(4, "0")}`,
       project: PROJECTS[Math.floor(rnd() * PROJECTS.length)],
-      firstTs: lastTs - Math.round((0.4 + rnd() * 3) * 3_600_000),
-      lastTs,
-      cost,
-      totalTokens: Math.round(cost * 830_000),
-      requests: Math.max(2, Math.round(cost * 12)),
-      models: (AGENT_MODELS[agent] ?? []).map(([m]) => m).join(","),
+      usage: AGENT_MODELS[agent].map(([model, share]) =>
+        usage(timestamp, model, cost * share),
+      ),
     });
   }
-  return out.sort((a, b) => b.lastTs - a.lastTs);
+  return rows;
+}
+
+function rangedSessionUsage(session: MockSession, params: QueryParams) {
+  return session.usage.filter(({ timestamp }) =>
+    (params.sinceMs == null || timestamp >= params.sinceMs)
+    && (params.untilMs == null || timestamp < params.untilMs),
+  );
+}
+
+function sessionUsageCost(row: ModelRow, mode: CostMode): number {
+  if (mode === "calculate") return row.cost * 2;
+  if (mode === "display") return row.cost / 2;
+  return row.cost;
+}
+
+function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function compareSessions(a: SessionCursor, b: SessionCursor): number {
+  return b.lastTs - a.lastTs || compareText(a.agent, b.agent) || compareText(a.sessionId, b.sessionId);
+}
+
+function sessions(params: QueryParams = {}): SessionRow[] {
+  const rows: SessionRow[] = [];
+  for (const session of sessionFixtures()) {
+    const usage = rangedSessionUsage(session, params);
+    if (usage.length === 0) continue;
+    rows.push({
+      agent: session.agent,
+      sessionId: session.sessionId,
+      project: session.project,
+      firstTs: usage[0].timestamp,
+      lastTs: usage[usage.length - 1].timestamp,
+      cost: usage.reduce((sum, { row }) => sum + sessionUsageCost(row, params.costMode ?? costMode), 0),
+      totalTokens: usage.reduce((sum, { row }) => sum + row.totalTokens, 0),
+      requests: usage.reduce((sum, { row }) => sum + row.requests, 0),
+      models: [...new Set(usage.map(({ row }) => row.model))].join(","),
+    });
+  }
+  return rows.sort(compareSessions);
+}
+
+function sessionsPage(params: SessionsPageQuery = {}): SessionsPageData {
+  const all = sessions(params);
+  const agents = [...new Set(all.map((row) => row.agent))].sort(compareText);
+  const search = params.search?.trim().toLowerCase() ?? "";
+  const matching = all.filter((row) =>
+    (params.agent == null || row.agent === params.agent)
+    && (!search
+      || row.project.toLowerCase().includes(search)
+      || row.sessionId.toLowerCase().includes(search)
+      || row.models.split(",").some((model) => model.toLowerCase().includes(search))),
+  );
+  const limit = Math.min(200, Math.max(1, params.limit ?? 50));
+  const cursor = params.cursor;
+  const remaining = cursor ? matching.filter((row) => compareSessions(row, cursor) > 0) : matching;
+  const rows = remaining.slice(0, limit);
+  const last = rows[rows.length - 1];
+  return {
+    rows,
+    total: matching.length,
+    nextCursor: last && remaining.length > rows.length
+      ? { lastTs: last.lastTs, agent: last.agent, sessionId: last.sessionId }
+      : null,
+    agents,
+  };
+}
+
+function sessionModels(params: QueryParams & { agent?: string; sessionId?: string } = {}): ModelRow[] {
+  const session = sessionFixtures().find(({ agent, sessionId }) =>
+    agent === params.agent && sessionId === params.sessionId,
+  );
+  if (!session) return [];
+
+  const models = new Map<string, ModelRow>();
+  for (const { row } of rangedSessionUsage(session, params)) {
+    const cost = sessionUsageCost(row, params.costMode ?? costMode);
+    const current = models.get(row.model);
+    if (current) {
+      current.cost += cost;
+      current.inputTokens += row.inputTokens;
+      current.outputTokens += row.outputTokens;
+      current.cacheCreationTokens += row.cacheCreationTokens;
+      current.cacheReadTokens += row.cacheReadTokens;
+      current.totalTokens += row.totalTokens;
+      current.requests += row.requests;
+    } else {
+      models.set(row.model, { ...row, cost });
+    }
+  }
+  return [...models.values()].sort((a, b) => b.cost - a.cost);
 }
 
 function projects(rows: DailyRow[]): ProjectRow[] {
@@ -450,12 +572,18 @@ export async function mockInvoke<T>(
       return hourly() as T;
     case "get_models":
       return models(filtered(args)) as T;
-    case "get_sessions":
-      return sessions(args) as T;
+    case "get_sessions": {
+      const params = args as (QueryParams & { limit?: number }) | undefined;
+      return sessions(params).slice(0, params?.limit ?? 200) as T;
+    }
+    case "get_sessions_page":
+      return sessionsPage(args as SessionsPageQuery | undefined) as T;
     case "get_projects":
       return projects(filtered(args)) as T;
     case "get_blocks":
       return blocks(args) as T;
+    case "get_active_block":
+      return pickActiveBlock(blocks({ ...args, sinceMs: blockLookbackSinceMs() })) as T;
     case "get_sources":
       return sources() as T;
     case "get_qoder_cn_recording":
@@ -464,11 +592,7 @@ export async function mockInvoke<T>(
       qoderCnRecording = args?.enabled === true;
       return undefined as T;
     case "get_session_models":
-      return models(
-        filtered({ sinceMs: Date.now() - 7 * DAY }).filter(
-          (r) => r.agent === (args?.agent as string),
-        ),
-      ) as T;
+      return sessionModels(args) as T;
     case "get_tray_mode":
       return trayMode as T;
     case "set_tray_mode":

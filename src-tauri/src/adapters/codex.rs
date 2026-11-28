@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::adapters::claude::{collect_jsonl, parse_timestamp_ms};
 use crate::adapters::{jsonl, AppendParse};
+use crate::adapters::ParseResult;
 use crate::types::UsageRecord;
 
 pub const AGENT: &str = "codex";
@@ -107,7 +108,7 @@ pub fn collect_files() -> Vec<PathBuf> {
 /// own config, so the home a log file lives under decides; the config is
 /// read at parse time, so toggling it applies to usage scanned from then
 /// on.
-fn fast_tier_for(log: &Path) -> bool {
+fn fast_tier_for(log: &Path) -> std::io::Result<bool> {
     let home = log
         .ancestors()
         .find(|a| {
@@ -123,12 +124,13 @@ fn fast_tier_for(log: &Path) -> bool {
         })
         .or_else(|| dirs::home_dir().map(|h| h.join(".codex")));
     let Some(config) = home.map(|b| b.join("config.toml")) else {
-        return false;
+        return Ok(false);
     };
-    let Ok(content) = std::fs::read_to_string(config) else {
-        return false;
-    };
-    config_sets_fast_tier(&content)
+    match std::fs::read_to_string(config) {
+        Ok(content) => Ok(config_sets_fast_tier(&content)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 fn config_sets_fast_tier(content: &str) -> bool {
@@ -162,12 +164,12 @@ struct ParseState {
 /// "token_count" event carrying last_token_usage (per-turn deltas).
 /// Identical events across session files are deduplicated by content key,
 /// matching ccusage's codex adapter.
-pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
-    parse_append(path, 0, None).records
+pub fn parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
+    Ok(parse_append(path, 0, None)?.records)
 }
 
 /// Incremental parse from byte `offset` (see [`AppendParse`]).
-pub fn parse_append(path: &Path, offset: u64, state: Option<&str>) -> AppendParse {
+pub fn parse_append(path: &Path, offset: u64, state: Option<&str>) -> ParseResult<AppendParse> {
     let mut st: ParseState = state
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
@@ -175,7 +177,7 @@ pub fn parse_append(path: &Path, offset: u64, state: Option<&str>) -> AppendPars
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
-    let fast = fast_tier_for(path);
+    let fast = fast_tier_for(path)?;
 
     let mut records = Vec::new();
     // Only these lines carry usage, the model, or the working directory;
@@ -198,12 +200,12 @@ pub fn parse_append(path: &Path, offset: u64, state: Option<&str>) -> AppendPars
         if let Some(rec) = parse_line(line, st, &session_id, fast) {
             records.push(rec);
         }
-    });
-    AppendParse {
+    })?;
+    Ok(AppendParse {
         records,
-        offset: end.unwrap_or(offset),
-        state: serde_json::to_string(&st).ok(),
-    }
+        offset: end,
+        state: Some(serde_json::to_string(&st)?),
+    })
 }
 
 fn parse_line(line: &str, st: &mut ParseState, session_id: &str, fast: bool) -> Option<UsageRecord> {
@@ -247,9 +249,6 @@ fn parse_line(line: &str, st: &mut ParseState, session_id: &str, fast: bool) -> 
     }
     let ts = raw.timestamp.as_deref().and_then(parse_timestamp_ms)?;
     let mut model = st.model.clone().unwrap_or_else(|| "gpt-5".to_string());
-    if fast {
-        model.push_str("-fast");
-    }
     // Codex reports input inclusive of cached reads; the billable
     // fresh input is input - cached (ccusage non_cached_input_tokens).
     let cached = usage.cached_input_tokens.min(usage.input_tokens);
@@ -257,10 +256,14 @@ fn parse_line(line: &str, st: &mut ParseState, session_id: &str, fast: bool) -> 
     // Content-based dedup key: identical events in different session
     // files (e.g. resumed sessions) count once.
     let dedup_key = format!(
-        "codex:{}:{}:{}:{}:{}:{}",
+        "codex:v2:{}:{}:{}:{}:{}:{}",
         ts, model, usage.input_tokens, cached, usage.output_tokens, usage.reasoning_output_tokens
     );
+    if fast {
+        model.push_str("-fast");
+    }
     Some(UsageRecord {
+        request_count: 1,
         agent: AGENT.to_string(),
         project: st.project.clone().unwrap_or_else(|| "Codex CLI".to_string()),
         session_id: session_id.to_string(),

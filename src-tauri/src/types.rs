@@ -13,6 +13,7 @@ pub struct UsageRecord {
     /// Epoch milliseconds (UTC).
     pub timestamp_ms: i64,
     pub model: String,
+    pub request_count: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
     /// 5-minute ephemeral cache creation tokens (or total cache creation

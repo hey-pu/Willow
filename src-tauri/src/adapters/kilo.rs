@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::adapters::{opencode, util};
+use crate::adapters::ParseResult;
 use crate::types::UsageRecord;
 
 pub const AGENT: &str = "kilo";
@@ -30,25 +31,20 @@ pub fn collect_files() -> Vec<PathBuf> {
         .collect()
 }
 
-pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
-    let Some(conn) = util::open_readonly_db(path) else {
-        return Vec::new();
-    };
-    let Ok(mut stmt) = conn.prepare("SELECT session_id, data FROM message") else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map([], |row| {
+pub fn parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
+    let conn = util::open_readonly_db(path)?;
+    let mut stmt = conn.prepare("SELECT session_id, data FROM message")?;
+    let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, Option<String>>(0)?,
             row.get::<_, Option<String>>(1)?,
         ))
-    }) else {
-        return Vec::new();
-    };
+    })?;
 
     let mut records = Vec::new();
     let mut seen = HashSet::new();
-    for (row_session, data) in rows.flatten() {
+    for row in rows {
+        let (row_session, data) = row?;
         let Some(value) = data.and_then(|d| serde_json::from_str::<Value>(&d).ok()) else {
             continue;
         };
@@ -60,7 +56,7 @@ pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
             records.push(rec);
         }
     }
-    records
+    Ok(records)
 }
 
 fn record_from_value(value: &Value, row_session: Option<&str>) -> Option<UsageRecord> {
@@ -103,6 +99,7 @@ fn record_from_value(value: &Value, row_session: Option<&str>) -> Option<UsageRe
         "kilo", model, ts, input, raw_output, reasoning, cache_read, cache_write, cost,
     );
     Some(UsageRecord {
+        request_count: 1,
         agent: AGENT.to_string(),
         project: "Kilo".to_string(),
         session_id,
@@ -154,7 +151,7 @@ mod tests {
         }
         drop(db);
 
-        let records = parse_file(&path);
+        let records = parse_file(&path).unwrap();
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].session_id, "ses_a");
         assert_eq!(records[0].output_tokens, 55);

@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use crate::adapters::util;
+use crate::adapters::ParseResult;
 use crate::types::UsageRecord;
 
 pub const AGENT: &str = "copilot";
@@ -98,7 +99,7 @@ fn session_state_files(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn is_session_state_file(path: &Path) -> bool {
+pub(crate) fn is_session_state_file(path: &Path) -> bool {
     path.file_name().is_some_and(|n| n == EVENTS_FILE)
         && path
             .parent()
@@ -107,9 +108,9 @@ fn is_session_state_file(path: &Path) -> bool {
             .is_some_and(|n| n == SESSION_STATE_DIR)
 }
 
-pub fn parse_file(path: &Path) -> Vec<UsageRecord> {
+pub fn parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
     if is_session_state_file(path) {
-        parse_session_state_file(path)
+        Ok(parse_session_state_file(path)?.0)
     } else {
         let state_root = copilot_root().map(|r| r.join(SESSION_STATE_DIR));
         parse_otel_file(path, state_root.as_deref())
@@ -167,11 +168,12 @@ struct Shutdown {
     output: u64,
     cache_read: u64,
     cache_write: u64,
+    requests: Option<u64>,
     dedup_key: String,
 }
 
 /// Every `session.shutdown` snapshot in one events file, in file order.
-fn read_shutdowns(path: &Path, session_id: &str) -> Vec<Shutdown> {
+fn read_shutdowns(path: &Path, session_id: &str) -> ParseResult<Vec<Shutdown>> {
     let mut out = Vec::new();
     util::for_each_line(path, |line| {
         if !util::contains_bytes(line, b"session.shutdown") {
@@ -196,10 +198,8 @@ fn read_shutdowns(path: &Path, session_id: &str) -> Vec<Shutdown> {
         let event_id = str_value(event.get("id"));
         for (raw_model, m) in metrics {
             let model = normalize_model(raw_model);
-            let Some(usage) = m.get("usage").filter(|u| u.is_object()) else {
-                continue;
-            };
-            let n = |k: &str| token_value(usage.get(k)).unwrap_or(0);
+            let usage = m.get("usage");
+            let n = |k: &str| token_value(usage.and_then(|u| u.get(k))).unwrap_or(0);
             let (input_raw, output, cache_read, cache_write, reasoning) = (
                 n("inputTokens"),
                 n("outputTokens"),
@@ -209,19 +209,19 @@ fn read_shutdowns(path: &Path, session_id: &str) -> Vec<Shutdown> {
             );
             let requests = m
                 .get("requests")
-                .and_then(|r| token_value(r.get("count")))
-                .unwrap_or(0);
+                .and_then(|r| token_value(r.get("count")));
             if model.is_empty()
-                || input_raw + output + cache_read + cache_write + reasoning + requests == 0
+                || (input_raw + output + cache_read + cache_write + reasoning == 0 && requests.is_none())
             {
                 continue;
             }
             // ccusage `session_state_dedup_key`.
             let dedup_key = match event_id {
                 Some(id) => format!("copilot:shutdown:{session_id}:{id}:{model}"),
-                None => format!(
-                    "copilot:shutdown:{session_id}:{ts}:{model}:{input_raw}:{output}:{cache_read}:{cache_write}:{reasoning}:{requests}"
-                ),
+                None => {
+                    let count = requests.unwrap_or(0);
+                    format!("copilot:shutdown:{session_id}:{ts}:{model}:{input_raw}:{output}:{cache_read}:{cache_write}:{reasoning}:{count}")
+                }
             };
             out.push(Shutdown {
                 ts,
@@ -230,19 +230,15 @@ fn read_shutdowns(path: &Path, session_id: &str) -> Vec<Shutdown> {
                 output,
                 cache_read,
                 cache_write,
+                requests,
                 dedup_key,
             });
         }
-    });
-    out
+    })?;
+    Ok(out)
 }
 
-/// Turn cumulative per-model snapshots into interval usage (ccusage
-/// `reconcile_session_state_entries`): a resumed session writes one
-/// shutdown per resume, each holding the running total, so every later
-/// snapshot subtracts its predecessor. Duplicate snapshots (same key)
-/// keep the latest one.
-fn reconcile_shutdowns(snapshots: Vec<Shutdown>) -> Vec<Shutdown> {
+fn unique_shutdowns(snapshots: &[Shutdown]) -> Vec<usize> {
     let mut latest_by_key: HashMap<&str, usize> = HashMap::new();
     for (i, s) in snapshots.iter().enumerate() {
         match latest_by_key.get(s.dedup_key.as_str()) {
@@ -254,29 +250,60 @@ fn reconcile_shutdowns(snapshots: Vec<Shutdown>) -> Vec<Shutdown> {
     }
     let mut keep: Vec<usize> = latest_by_key.into_values().collect();
     keep.sort_unstable();
+    keep
+}
 
+/// Turn cumulative per-model snapshots into interval usage.
+fn reconcile_shutdowns(snapshots: Vec<Shutdown>) -> Vec<Shutdown> {
     let mut by_model: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for &i in &keep {
+    for i in unique_shutdowns(&snapshots) {
         by_model.entry(snapshots[i].model.as_str()).or_default().push(i);
     }
     let mut out = Vec::new();
     for (_, mut idxs) in by_model {
         idxs.sort_by_key(|&i| (snapshots[i].ts, i));
         let mut previous: Option<&Shutdown> = None;
+        let mut last_count = 0;
+        let mut estimated = 0;
         for i in idxs {
             let cur = &snapshots[i];
-            let interval = match previous {
+            let reset = cur.requests.is_some_and(|count| count < last_count);
+            let delta = |now: u64, old: u64| {
+                if reset && now < old { now } else { now.saturating_sub(old) }
+            };
+            let mut interval = match previous {
                 None => cur.clone(),
                 Some(base) => Shutdown {
-                    input: cur.input.saturating_sub(base.input),
-                    output: cur.output.saturating_sub(base.output),
-                    cache_read: cur.cache_read.saturating_sub(base.cache_read),
-                    cache_write: cur.cache_write.saturating_sub(base.cache_write),
+                    input: delta(cur.input, base.input),
+                    output: delta(cur.output, base.output),
+                    cache_read: delta(cur.cache_read, base.cache_read),
+                    cache_write: delta(cur.cache_write, base.cache_write),
                     ..cur.clone()
                 },
             };
-            previous = Some(cur);
-            if interval.input + interval.output + interval.cache_read + interval.cache_write > 0 {
+            if reset || cur.input + cur.output + cur.cache_read + cur.cache_write > 0 {
+                previous = Some(cur);
+            }
+            let has_tokens = interval.input + interval.output + interval.cache_read + interval.cache_write > 0;
+            let requests = match cur.requests {
+                Some(count) => {
+                    let confirmed = if reset { count } else { count - last_count };
+                    if reset {
+                        estimated = 0;
+                    }
+                    let increment = confirmed.saturating_sub(estimated);
+                    estimated = estimated.saturating_sub(confirmed);
+                    last_count = count;
+                    increment
+                }
+                None => {
+                    let estimate = u64::from(has_tokens);
+                    estimated += estimate;
+                    estimate
+                }
+            };
+            if has_tokens || requests > 0 {
+                interval.requests = Some(requests);
                 out.push(interval);
             }
         }
@@ -292,13 +319,19 @@ fn session_id_from_state_path(path: &Path) -> Option<String> {
         .filter(|n| !n.is_empty())
 }
 
-fn parse_session_state_file(path: &Path) -> Vec<UsageRecord> {
-    let Some(session_id) = session_id_from_state_path(path) else {
-        return Vec::new();
-    };
-    reconcile_shutdowns(read_shutdowns(path, &session_id))
+pub(crate) struct SessionCoverage {
+    pub session_id: String,
+    pub models: HashMap<String, ShutdownCoverage>,
+}
+
+pub(crate) fn parse_session_state_file(path: &Path) -> ParseResult<(Vec<UsageRecord>, SessionCoverage)> {
+    let session_id = session_id_from_state_path(path).ok_or("missing Copilot session id")?;
+    let snapshots = read_shutdowns(path, &session_id)?;
+    let models = shutdown_coverage(&snapshots);
+    let records = reconcile_shutdowns(snapshots)
         .into_iter()
         .map(|s| UsageRecord {
+            request_count: s.requests.unwrap_or(1),
             agent: AGENT.to_string(),
             project: "GitHub Copilot CLI".to_string(),
             session_id: session_id.clone(),
@@ -312,13 +345,27 @@ fn parse_session_state_file(path: &Path) -> Vec<UsageRecord> {
             cost_usd: None,
             dedup_key: Some(s.dedup_key),
         })
-        .collect()
+        .collect();
+    Ok((records, SessionCoverage { session_id, models }))
 }
 
-/// Latest shutdown timestamp per model for one session, read from its
-/// session-state file. Used to drop OTel rows the snapshot already covers.
-fn latest_shutdowns(state_root: &Path, session_id: &str) -> HashMap<String, i64> {
-    let mut latest = HashMap::new();
+#[derive(Default)]
+pub(crate) struct ShutdownCoverage {
+    pub tokens_through: Option<i64>,
+    pub requests_through: Option<i64>,
+}
+
+impl ShutdownCoverage {
+    pub fn includes_tokens(&self, timestamp: i64) -> bool {
+        self.tokens_through.is_some_and(|ts| timestamp <= ts)
+    }
+
+    pub fn includes_requests(&self, timestamp: i64) -> bool {
+        self.requests_through.is_some_and(|ts| timestamp <= ts)
+    }
+}
+
+fn latest_shutdowns(state_root: &Path, session_id: &str) -> ParseResult<HashMap<String, ShutdownCoverage>> {
     // The session id comes from telemetry attributes: only accept a plain
     // single path component so it can never point outside session-state.
     let safe = !session_id.is_empty()
@@ -326,17 +373,24 @@ fn latest_shutdowns(state_root: &Path, session_id: &str) -> HashMap<String, i64>
         && session_id != ".."
         && !session_id.contains(['/', '\\']);
     if !safe {
-        return latest;
+        return Ok(HashMap::new());
     }
     let path = state_root.join(session_id).join(EVENTS_FILE);
-    if !path.is_file() {
-        return latest;
+    if !path.try_exists()? {
+        return Ok(HashMap::new());
     }
-    for s in read_shutdowns(&path, session_id) {
-        let e = latest.entry(s.model).or_insert(s.ts);
-        if s.ts > *e {
-            *e = s.ts;
+    Ok(shutdown_coverage(&read_shutdowns(&path, session_id)?))
+}
+
+fn shutdown_coverage(snapshots: &[Shutdown]) -> HashMap<String, ShutdownCoverage> {
+    let mut latest = HashMap::new();
+    for i in unique_shutdowns(snapshots) {
+        let s = &snapshots[i];
+        let coverage = latest.entry(s.model.clone()).or_insert_with(ShutdownCoverage::default);
+        if s.input + s.output + s.cache_read + s.cache_write > 0 {
+            coverage.tokens_through = coverage.tokens_through.max(Some(s.ts));
         }
+        coverage.requests_through = coverage.requests_through.max(Some(s.ts));
     }
     latest
 }
@@ -518,7 +572,7 @@ fn otel_tokens(attrs: &Map<String, Value>) -> (u64, u64, u64, u64) {
     (input, output + total.saturating_sub(known), cache_read, cache_creation)
 }
 
-fn parse_otel_file(path: &Path, state_root: Option<&Path>) -> Vec<UsageRecord> {
+pub(crate) fn parse_otel_file(path: &Path, state_root: Option<&Path>) -> ParseResult<Vec<UsageRecord>> {
     let fallback_ts = util::mtime_ms(path);
     let mut traces: HashMap<String, TraceContext> = HashMap::new();
     let mut candidates: Vec<Candidate> = Vec::new();
@@ -575,7 +629,7 @@ fn parse_otel_file(path: &Path, state_root: Option<&Path>) -> Vec<UsageRecord> {
             cache_read,
             cache_creation,
         });
-    });
+    })?;
 
     // Cross-source dedup: a lower-priority source is dropped when a
     // higher-priority source already covers its trace or response id.
@@ -607,7 +661,7 @@ fn parse_otel_file(path: &Path, state_root: Option<&Path>) -> Vec<UsageRecord> {
         })
         .collect();
 
-    let mut shutdown_cache: HashMap<String, HashMap<String, i64>> = HashMap::new();
+    let mut shutdown_cache: HashMap<String, HashMap<String, ShutdownCoverage>> = HashMap::new();
     let mut seen_keys = HashSet::new();
     let mut records = Vec::new();
     for (c, emit) in candidates.into_iter().zip(emit) {
@@ -625,12 +679,19 @@ fn parse_otel_file(path: &Path, state_root: Option<&Path>) -> Vec<UsageRecord> {
             .or_else(|| c.trace_id.clone())
             .unwrap_or_else(|| "unknown-session".to_string());
 
+        let mut request_count = 1;
         if let Some(root) = state_root {
-            let shutdowns = shutdown_cache
-                .entry(session_id.clone())
-                .or_insert_with(|| latest_shutdowns(root, &session_id));
-            if shutdowns.get(&model).is_some_and(|shutdown_ts| c.ts <= *shutdown_ts) {
-                continue;
+            let shutdowns = match shutdown_cache.entry(session_id.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => entry.insert(latest_shutdowns(root, &session_id)?),
+            };
+            if let Some(coverage) = shutdowns.get(&model) {
+                if coverage.includes_tokens(c.ts) {
+                    continue;
+                }
+                if coverage.includes_requests(c.ts) {
+                    request_count = 0;
+                }
             }
         }
 
@@ -653,6 +714,7 @@ fn parse_otel_file(path: &Path, state_root: Option<&Path>) -> Vec<UsageRecord> {
             continue;
         }
         records.push(UsageRecord {
+            request_count,
             agent: AGENT.to_string(),
             project: "GitHub Copilot CLI".to_string(),
             session_id,
@@ -667,7 +729,7 @@ fn parse_otel_file(path: &Path, state_root: Option<&Path>) -> Vec<UsageRecord> {
             dedup_key: Some(dedup_key),
         });
     }
-    records
+    Ok(records)
 }
 
 #[cfg(test)]
@@ -772,7 +834,7 @@ mod tests {
         std::fs::write(&file, lines.join("\n")).unwrap();
         assert!(is_session_state_file(&file));
 
-        let records = parse_file(&file);
+        let records = parse_file(&file).unwrap();
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].model, "test-model");
         assert_eq!(records[0].session_id, "session-1");
@@ -786,6 +848,46 @@ mod tests {
         assert_eq!((records[1].input_tokens, records[1].output_tokens), (80, 30));
         assert_eq!((records[1].cache_read_tokens, records[1].cache_creation_5m), (10, 10));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn counts_requests_per_model_after_snapshot_deduplication() {
+        let file = util::test_dir("copilot-requests").join(SESSION_STATE_DIR).join("one").join(EVENTS_FILE);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let samples = [
+            ("a", 1, "gpt", Some(20), 100),
+            ("b", 2, "gpt", Some(25), 100),
+            ("b", 2, "gpt", Some(25), 100),
+            ("c", 3, "gpt", Some(25), 100),
+            ("d", 1, "reset", Some(20), 50),
+            ("e", 2, "reset", Some(3), 10),
+            ("f", 3, "reset", Some(5), 20),
+            ("g", 1, "mixed", Some(0), 10),
+            ("h", 2, "mixed", None, 20),
+            ("i", 3, "mixed", Some(5), 25),
+            ("j", 1, "request-only", Some(3), 0),
+            ("k", 1, "delayed", Some(20), 100),
+            ("l", 2, "delayed", None, 110),
+            ("m", 3, "delayed", Some(20), 110),
+            ("n", 4, "delayed", Some(21), 120),
+        ];
+        let lines: Vec<_> = samples.into_iter().map(|(id, day, model, count, input)| {
+            let mut metrics = json!({"usage":{"inputTokens":input}});
+            if let Some(count) = count {
+                metrics["requests"] = json!({"count": count});
+            }
+            json!({"type":"session.shutdown", "id": id, "timestamp": format!("2026-01-0{day}T00:00:00Z"),
+                "data":{"modelMetrics":{model:metrics}}}).to_string()
+        }).collect();
+        std::fs::write(&file, lines.join("\n")).unwrap();
+        let rows = parse_file(&file).unwrap();
+        let values = |model| rows.iter().filter(|r| r.model == model)
+            .map(|r| (r.request_count, r.total_tokens())).collect::<Vec<_>>();
+        assert_eq!(values("gpt"), [(20, 100), (5, 0)]);
+        assert_eq!(values("reset"), [(20, 50), (3, 10), (2, 10)]);
+        assert_eq!(values("mixed"), [(0, 10), (1, 10), (4, 5)]);
+        assert_eq!(values("request-only"), [(3, 0)]);
+        assert_eq!(values("delayed"), [(20, 100), (1, 10), (0, 10)]);
     }
 
     #[test]
@@ -836,7 +938,7 @@ mod tests {
         )
         .unwrap();
 
-        let records = parse_otel_file(&otel, Some(&state_root));
+        let records = parse_otel_file(&otel, Some(&state_root)).unwrap();
         let inputs: Vec<(String, String, u64)> = records
             .iter()
             .map(|r| (r.session_id.clone(), r.model.clone(), r.input_tokens))
@@ -850,7 +952,16 @@ mod tests {
             ]
         );
         // Without session-state every span counts.
-        assert_eq!(parse_otel_file(&otel, None).len(), 4);
+        assert_eq!(parse_otel_file(&otel, None).unwrap().len(), 4);
+        std::fs::write(&state, json!({
+            "type":"session.shutdown", "timestamp":"2026-04-15T09:52:27.352Z", "id":"requests-only",
+            "data":{"modelMetrics":{"test-model":{"requests":{"count":20}}}}
+        }).to_string()).unwrap();
+        let raw = parse_otel_file(&otel, Some(&state_root)).unwrap();
+        assert_eq!(raw.len(), 4);
+        assert_eq!((raw[0].request_count, raw[0].total_tokens()), (0, 101));
+        assert_eq!(raw[1].request_count, 1);
+        assert_eq!(parse_session_state_file(&state).unwrap().0[0].request_count, 20);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -903,7 +1014,7 @@ mod tests {
             .join("\n"),
         )
         .unwrap();
-        let records = parse_otel_file(&otel, None);
+        let records = parse_otel_file(&otel, None).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].input_tokens, 60);
         assert_eq!(records[0].dedup_key.as_deref(), Some("copilot:t:chat-1"));

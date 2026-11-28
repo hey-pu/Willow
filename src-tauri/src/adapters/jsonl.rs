@@ -52,21 +52,18 @@ pub fn scan_lines(
 
 /// FNV-1a hash of up to 4 KiB ending at `end`: a cheap check that the
 /// bytes already parsed were not rewritten before resuming at `end`.
-pub fn tail_hash(path: &Path, end: u64) -> Option<i64> {
+pub fn tail_hash(path: &Path, end: u64) -> std::io::Result<i64> {
     let start = end.saturating_sub(4096);
-    let mut file = File::open(path).ok()?;
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut bytes = Vec::with_capacity((end - start) as usize);
-    file.take(end - start).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 != end - start {
-        return None;
-    }
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = vec![0; (end - start) as usize];
+    file.read_exact(&mut bytes)?;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in bytes {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
-    Some(h as i64)
+    Ok(h as i64)
 }
 
 /// Readable project name from a working directory: its last component,
@@ -114,7 +111,7 @@ mod tests {
         let end2 = scan_lines(&p, end, &[], |l, _| again.push(l.to_string())).unwrap();
         assert_eq!(end2, end);
         assert_eq!(again, vec!["{\"usage\":3".to_string()]);
-        assert!(tail_hash(&p, end).is_some());
+        assert!(tail_hash(&p, end).is_ok());
     }
 
     #[test]
