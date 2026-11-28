@@ -1190,3 +1190,11 @@ mod token_setting_tests {
         assert_eq!(restored.language, "zh");
     }
 }
+
+#[cfg(test)]
+mod ci_gate_negative_probe {
+    #[test]
+    fn deliberately_failing_gate_probe() {
+        assert!(false, "temporary CI gate verification");
+    }
+}
