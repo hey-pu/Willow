@@ -12,6 +12,7 @@ import {
   BarChart3,
   Bot,
   Check,
+  FolderGit2,
   LayoutDashboard,
   ListTree,
   RefreshCw,
@@ -40,6 +41,7 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Logo } from "@/components/Logo";
 import { UpdateNotice } from "@/components/UpdateNotice";
+import { BackupSettings } from "@/components/BackupSettings";
 
 // Lazy pages: keeps recharts and the page bodies out of the initial
 // bundle, which the lightweight quick panel shares.
@@ -55,6 +57,9 @@ const SessionsPage = lazy(() =>
 const ModelsPage = lazy(() =>
   import("@/pages/Models").then((m) => ({ default: m.ModelsPage })),
 );
+const ProjectsPage = lazy(() =>
+  import("@/pages/Projects").then((m) => ({ default: m.ProjectsPage })),
+);
 const BlocksPage = lazy(() =>
   import("@/pages/Blocks").then((m) => ({ default: m.BlocksPage })),
 );
@@ -62,13 +67,14 @@ const SettingsPage = lazy(() =>
   import("@/pages/Settings").then((m) => ({ default: m.SettingsPage })),
 );
 
-type Page = "overview" | "trends" | "sessions" | "models" | "blocks" | "settings";
+type Page = "overview" | "trends" | "sessions" | "models" | "projects" | "blocks" | "settings";
 
 const NAV: { id: Page; labelKey: I18nKey; icon: typeof LayoutDashboard }[] = [
   { id: "overview", labelKey: "nav.overview", icon: LayoutDashboard },
   { id: "trends", labelKey: "nav.trends", icon: BarChart3 },
   { id: "sessions", labelKey: "nav.sessions", icon: ListTree },
   { id: "models", labelKey: "nav.models", icon: Bot },
+  { id: "projects", labelKey: "projects.nav", icon: FolderGit2 },
   { id: "blocks", labelKey: "nav.blocks", icon: Timer },
   { id: "settings", labelKey: "nav.settings", icon: Settings },
 ];
@@ -94,6 +100,20 @@ function loadRange(): DateRange {
 function App() {
   const { t } = useI18n();
   const [page, setPage] = useState<Page>("overview");
+  const [collectionReady, setCollectionReady] = useState<boolean | null>(IN_TAURI ? null : true);
+  const [collectionError, setCollectionError] = useState(false);
+  const [collectionAttempt, setCollectionAttempt] = useState(0);
+  useEffect(() => {
+    if (!IN_TAURI) return;
+    let cancelled = false;
+    setCollectionError(false);
+    api.getBackupStatus()
+      .then((status) => { if (!cancelled) setCollectionReady(status.collectionReady); })
+      .catch(() => { if (!cancelled) setCollectionError(true); });
+    return () => { cancelled = true; };
+  }, [collectionAttempt]);
+  const [selectedProject, setSelectedProject] = useState<string | null>(null);
+  const [projectsVisited, setProjectsVisited] = useState(false);
   const [range, setRange] = useState<DateRange>(loadRange);
   // Backend-owned (it also drives the menu-bar title); the main window
   // migrates the old localStorage copy once. Null until first read.
@@ -205,6 +225,7 @@ function App() {
     // Deep links from the quick panel's stat cards.
     const unlistenNav = onEvent<string>("navigate-page", (e) => {
       if (NAV.some((n) => n.id === e.payload)) {
+        if (e.payload === "projects") setProjectsVisited(true);
         setPage(e.payload as Page);
       }
     });
@@ -235,6 +256,26 @@ function App() {
     localStorage.setItem(RANGE_KEY, JSON.stringify(range));
   }, [range]);
 
+  if (collectionError) {
+    return (
+      <main className="flex h-full items-center justify-center p-6">
+        <div className="space-y-3 text-center">
+          <p role="alert">{t("common.loadFailed")}</p>
+          <Button onClick={() => setCollectionAttempt((value) => value + 1)}>{t("common.retry")}</Button>
+        </div>
+      </main>
+    );
+  }
+  if (collectionReady === null) {
+    return <main className="p-6"><Skeleton className="h-48" /></main>;
+  }
+  if (!collectionReady) {
+    return (
+      <main className="mx-auto w-full max-w-3xl p-6">
+        <BackupSettings firstRun onCollectionStarted={() => setCollectionReady(true)} />
+      </main>
+    );
+  }
   return (
     <div className="flex h-full">
       {/* Sidebar: on macOS it stays transparent so the window vibrancy
@@ -265,7 +306,10 @@ function App() {
           {NAV.map((item) => (
             <button
               key={item.id}
-              onClick={() => setPage(item.id)}
+              onClick={() => {
+                if (item.id === "projects") setProjectsVisited(true);
+                setPage(item.id);
+              }}
               aria-current={page === item.id ? "page" : undefined}
               className={cn(
                 "flex w-full items-center gap-2.5 rounded-lg border-s-2 border-transparent px-3 py-2 text-sm transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
@@ -348,6 +392,11 @@ function App() {
               params={params}
               refreshKey={refreshKey}
               hourly={isSingleLocalDay(rangeBounds(range))}
+              onProjects={(project) => {
+                setSelectedProject(project);
+                setProjectsVisited(true);
+                setPage("projects");
+              }}
             />
           )}
           {page === "trends" && (
@@ -362,6 +411,16 @@ function App() {
           )}
           {page === "models" && (
             <ModelsPage params={params} refreshKey={refreshKey} />
+          )}
+          {(projectsVisited || page === "projects") && (
+            <div hidden={page !== "projects"}>
+              <ProjectsPage
+                params={params}
+                refreshKey={refreshKey}
+                selectedProject={selectedProject}
+                onSelectProject={setSelectedProject}
+              />
+            </div>
           )}
           {page === "blocks" && (
             <BlocksPage costMode={costMode} refreshKey={refreshKey} />

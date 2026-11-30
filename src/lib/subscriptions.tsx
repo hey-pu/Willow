@@ -1,124 +1,130 @@
-import {
-  createContext,
-  useCallback,
-  useContext,
-  useEffect,
-  useState,
-  type ReactNode,
-} from "react";
+import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+import { api, IN_TAURI, onEvent } from "./api";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { legacyPlans, periodAt } from "./subscriptionPeriods";
+export { periodAt } from "./subscriptionPeriods";
 
-/** A flat-rate plan the user pays for (e.g. Claude Max $100/mo), pinned to
- *  the agent whose local usage it covers so we can price that usage at API
- *  rates and show the real ROI. */
-export interface Subscription {
-  id: string;
+export interface SubscriptionTerms {
   name: string;
   monthlyUsd: number;
-  /** Agent keys this subscription covers (see AGENT_LABELS in format.ts). */
   agents: string[];
+  renewalDay: number;
+  effectiveAt: number;
+}
+
+export interface Subscription extends SubscriptionTerms {
+  id: string;
+  versions: SubscriptionTerms[];
+  endedAt?: number;
+}
+
+export interface SubscriptionState {
+  schemaVersion: number;
+  revision: number;
+  plans: Subscription[];
 }
 
 const STORAGE_KEY = "tokbar-subscriptions";
 
-function uid(): string {
-  if (typeof crypto !== "undefined" && crypto.randomUUID) {
-    return crypto.randomUUID();
-  }
-  return `s-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
-}
-
-function load(): Subscription[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.flatMap((s): Subscription[] => {
-      if (!s || typeof s !== "object") return [];
-      const o = s as Record<string, unknown>;
-      if (
-        typeof o.id !== "string" ||
-        typeof o.name !== "string" ||
-        typeof o.monthlyUsd !== "number"
-      ) {
-        return [];
-      }
-      let agents: string[] = [];
-      if (Array.isArray(o.agents)) {
-        agents = o.agents.filter((a): a is string => typeof a === "string");
-      } else if (typeof o.agent === "string") {
-        // Migrate the original single-agent shape.
-        agents = [o.agent];
-      }
-      return [{ id: o.id, name: o.name, monthlyUsd: o.monthlyUsd, agents }];
-    });
-  } catch {
-    return [];
-  }
+export function termsAt(subscription: Subscription, timestamp: number): SubscriptionTerms | undefined {
+  return subscription.versions.filter((version) => version.effectiveAt <= timestamp)
+    .sort((a, b) => b.effectiveAt - a.effectiveAt)[0];
 }
 
 interface SubscriptionsValue {
   subscriptions: Subscription[];
-  add: (sub: Omit<Subscription, "id">) => void;
-  update: (id: string, patch: Partial<Omit<Subscription, "id">>) => void;
+  ready: boolean;
+  error: boolean;
+  retry: () => void;
+  add: (sub: Pick<Subscription, "name" | "monthlyUsd" | "agents">) => void;
+  update: (id: string, patch: Partial<Pick<Subscription, "name" | "monthlyUsd" | "agents" | "renewalDay">>) => Promise<boolean>;
   remove: (id: string) => void;
 }
 
 const SubscriptionsContext = createContext<SubscriptionsValue>({
-  subscriptions: [],
-  add: () => {},
-  update: () => {},
-  remove: () => {},
+  subscriptions: [], ready: false, error: false, retry: () => {}, add: () => {}, update: async () => false, remove: () => {},
 });
 
 export function SubscriptionsProvider({ children }: { children: ReactNode }) {
-  const [subscriptions, setSubscriptions] = useState<Subscription[]>(load);
+  const [state, setState] = useState<SubscriptionState | null>(null);
+  const [error, setError] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
-  const mutate = useCallback(
-    (fn: (prev: Subscription[]) => Subscription[]) => {
-      setSubscriptions((prev) => {
-        const next = fn(prev);
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-        return next;
-      });
-    },
-    [],
-  );
-
-  // Keep the main window and the menu-bar quick panel in sync: a storage
-  // event fires in the other window when one of them writes.
   useEffect(() => {
-    const onStorage = (e: StorageEvent) => {
-      if (e.key === STORAGE_KEY) setSubscriptions(load());
+    let cancelled = false;
+    async function load() {
+      try {
+        setError(false);
+        let loaded = await api.getSubscriptionState();
+        if (!loaded) {
+          const label = IN_TAURI ? getCurrentWebviewWindow().label : new URLSearchParams(location.search).get("window") ?? "main";
+          if (label !== "main") return;
+          const plans = legacyPlans(localStorage.getItem(STORAGE_KEY));
+          try {
+            loaded = await api.saveSubscriptionState(null, plans);
+          } catch (error) {
+            loaded = await api.getSubscriptionState();
+            if (!loaded) throw error;
+          }
+        }
+        if (!cancelled) setState(loaded);
+      } catch (error) {
+        console.error("Subscription load failed:", error);
+        if (!cancelled) setError(true);
+      }
+    }
+    void load();
+    return () => { cancelled = true; };
+  }, [attempt]);
+
+  useEffect(() => {
+    const reload = (event: StorageEvent) => {
+      if (event.key === "tokbar-subscriptions-v2") setAttempt((value) => value + 1);
     };
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
+    window.addEventListener("storage", reload);
+    let stop: (() => void) | undefined;
+    void onEvent("subscriptions-changed", () => setAttempt((value) => value + 1)).then((unlisten) => { stop = unlisten; });
+    return () => { window.removeEventListener("storage", reload); stop?.(); };
   }, []);
 
-  const add = useCallback(
-    (sub: Omit<Subscription, "id">) =>
-      mutate((prev) => [...prev, { ...sub, id: uid() }]),
-    [mutate],
-  );
-  const update = useCallback(
-    (id: string, patch: Partial<Omit<Subscription, "id">>) =>
-      mutate((prev) =>
-        prev.map((s) => (s.id === id ? { ...s, ...patch } : s)),
-      ),
-    [mutate],
-  );
-  const remove = useCallback(
-    (id: string) => mutate((prev) => prev.filter((s) => s.id !== id)),
-    [mutate],
-  );
+  const mutate = useCallback(async (change: (plans: Subscription[]) => Subscription[]) => {
+    try {
+      const current = await api.getSubscriptionState();
+      if (!current) throw new Error("Subscriptions have not migrated");
+      const saved = await api.saveSubscriptionState(current.revision, change(current.plans));
+      setState(saved);
+      setError(false);
+      return true;
+    } catch (error) {
+      console.error("Subscription save failed:", error);
+      setError(true);
+      return false;
+    }
+  }, []);
 
-  return (
-    <SubscriptionsContext.Provider
-      value={{ subscriptions, add, update, remove }}
-    >
-      {children}
-    </SubscriptionsContext.Provider>
-  );
+  const add = useCallback((sub: Pick<Subscription, "name" | "monthlyUsd" | "agents">) => {
+    const terms = { ...sub, renewalDay: 1, effectiveAt: periodAt(Date.now(), 1).start };
+    const id = crypto.randomUUID();
+    void mutate((plans) => [...plans, { ...terms, id, versions: [terms] }]);
+  }, [mutate]);
+  const update = useCallback((id: string, patch: Partial<Pick<Subscription, "name" | "monthlyUsd" | "agents" | "renewalDay">>) => {
+    return mutate((plans) => plans.map((plan) => {
+      if (plan.id !== id) return plan;
+      const current = termsAt(plan, Date.now()) ?? plan;
+      const effectiveAt = periodAt(Date.now(), current.renewalDay).end;
+      const previous = plan.versions.find((version) => version.effectiveAt === effectiveAt) ?? current;
+      const next = { ...previous, ...patch, effectiveAt };
+      return { ...plan, ...next, versions: [...plan.versions.filter((version) => version.effectiveAt !== effectiveAt), next] };
+    }));
+  }, [mutate]);
+  const remove = useCallback((id: string) => {
+    void mutate((plans) => plans.map((plan) => plan.id === id ? { ...plan, endedAt: periodAt(Date.now(), (termsAt(plan, Date.now()) ?? plan).renewalDay).end } : plan));
+  }, [mutate]);
+
+  return <SubscriptionsContext.Provider value={{
+    subscriptions: state?.plans ?? [], ready: state !== null, error,
+    retry: () => setAttempt((value) => value + 1), add, update, remove,
+  }}>{children}</SubscriptionsContext.Provider>;
 }
 
 export function useSubscriptions() {

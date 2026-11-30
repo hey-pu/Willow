@@ -32,6 +32,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Button } from "@/components/ui/button";
 import { LoadError } from "@/components/LoadError";
 import { UnpricedBadge } from "@/components/UnpricedBadge";
+import { ReportExport } from "@/components/ReportExport";
+import { useModelDisplayNameRevision } from "@/lib/useModelDisplayNames";
 
 /** Per-session model rows, or "error" when that query failed. */
 type Detail = ModelRow[] | "error";
@@ -54,6 +56,7 @@ export function SessionsPage({
   refreshKey: number;
 }) {
   const { t } = useI18n();
+  const [displayNameRevision] = useModelDisplayNameRevision();
   const [attempt, setAttempt] = useState(0);
   const [search, setSearch] = useState("");
   const [querySearch, setQuerySearch] = useState("");
@@ -62,8 +65,8 @@ export function SessionsPage({
   const { sinceMs, untilMs, costMode } = params;
 
   const detailScope = useMemo(
-    () => ({ params: { sinceMs, untilMs, costMode }, refreshKey }),
-    [sinceMs, untilMs, costMode, refreshKey],
+    () => ({ params: { sinceMs, untilMs, costMode }, refreshKey, displayNameRevision }),
+    [sinceMs, untilMs, costMode, refreshKey, displayNameRevision],
   );
   const [detailCache, setDetailCache] = useState<{
     scope: typeof detailScope;
@@ -196,6 +199,9 @@ export function SessionsPage({
             {page && <span className="text-xs font-normal">({formatNumber(page.total)})</span>}
           </CardTitle>
           <div className="flex flex-wrap items-center gap-2">
+            <ReportExport request={{ kind: "sessions", query: {
+              ...detailScope.params, search: querySearch || undefined, agent: agentFilter ?? undefined,
+            }, granularity: "day" }} />
             {/* Agent filter */}
             <div className="flex rounded-lg border border-border p-0.5">
               <button
@@ -347,25 +353,25 @@ function SessionRowGroup({
         </TableCell>
         <TableCell>
           <div className="max-w-56">
-            <div className="truncate font-medium">{s.project}</div>
-            <div className="truncate font-mono text-xs text-muted-foreground">
+            <div className="truncate font-medium" title={s.project}>{s.project}</div>
+            <div className="truncate font-mono text-xs text-muted-foreground" title={s.sessionId}>
               {s.sessionId}
             </div>
           </div>
         </TableCell>
         <TableCell>
-          <Badge variant={AGENT_BADGE[s.agent] ?? "default"}>
-            {agentLabel(s.agent)}
+          <Badge variant={AGENT_BADGE[s.agent] ?? "default"} className="min-w-0 max-w-32" title={agentLabel(s.agent)}>
+            <span className="truncate">{agentLabel(s.agent)}</span>
           </Badge>
         </TableCell>
         <TableCell className="max-w-44">
-          <div className="flex flex-wrap gap-1">
+          <div className="flex min-w-0 max-w-44 flex-wrap gap-1">
             {s.models
               .split(",")
               .filter(Boolean)
               .map((m) => (
-                <Badge key={m} variant="outline">
-                  {shortModelName(m)}
+                <Badge key={m} variant="outline" className="min-w-0 max-w-full" title={m}>
+                  <span className="truncate">{shortModelName(m)}</span>
                 </Badge>
               ))}
           </div>
@@ -432,8 +438,8 @@ function SessionRowGroup({
                   {detail.map((m) => (
                     <tr key={m.model} className="border-t border-border/50">
                       <td className="px-10 py-2 font-medium">
-                        <span className="flex items-center gap-1.5">
-                          <span title={m.model}>{shortModelName(m.model)}</span>
+                        <span className="flex min-w-0 max-w-64 items-center gap-1.5">
+                          <span className="truncate" title={`${m.displayName ?? m.model}\n${m.model}`}>{shortModelName(m.displayName ?? m.model)}</span>
                           {m.priced === false && <UnpricedBadge />}
                         </span>
                       </td>

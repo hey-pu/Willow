@@ -143,10 +143,10 @@ export function BlocksPage({
                 value={`${formatCost(b.burnRateCostPerHour)}${t("unit.perHour")}`}
               />
             )}
-            <div className="ml-auto flex flex-wrap gap-1">
+            <div className="ml-auto flex min-w-0 max-w-full flex-wrap gap-1">
               {b.models.slice(0, 4).map((m) => (
-                <Badge key={m} variant="outline">
-                  {shortModelName(m)}
+                <Badge key={m} variant="outline" className="min-w-0 max-w-56" title={m}>
+                  <span className="truncate">{shortModelName(m)}</span>
                 </Badge>
               ))}
             </div>

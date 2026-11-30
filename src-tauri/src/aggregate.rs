@@ -216,6 +216,8 @@ pub fn hourly(
 #[serde(rename_all = "camelCase")]
 pub struct ModelRow {
     pub model: String,
+    pub display_name: Option<String>,
+    pub sources: Vec<ModelSourceRow>,
     pub cost: f64,
     pub input_tokens: i64,
     pub output_tokens: i64,
@@ -226,6 +228,26 @@ pub struct ModelRow {
     /// False when no price is known for the model (its cost reads $0);
     /// filled in by the command layer, which owns the pricing table.
     pub priced: bool,
+    pub cache_read_ratio: Option<f64>,
+    pub cache_net_savings: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSourceRow {
+    pub agent: String,
+    pub raw_model_id: String,
+    pub display_name: Option<String>,
+    pub cost: f64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub total_tokens: i64,
+    pub requests: i64,
+    pub priced: bool,
+    pub cache_read_ratio: Option<f64>,
+    pub cache_net_savings: Option<f64>,
 }
 
 pub fn models(
@@ -249,6 +271,8 @@ pub fn models(
         .query_map([], |row| {
             Ok(ModelRow {
                 model: row.get(0)?,
+                display_name: None,
+                sources: Vec::new(),
                 cost: row.get(1)?,
                 input_tokens: row.get(2)?,
                 output_tokens: row.get(3)?,
@@ -257,9 +281,52 @@ pub fn models(
                 total_tokens: row.get(6)?,
                 requests: row.get(7)?,
                 priced: true,
+                cache_read_ratio: None,
+                cache_net_savings: None,
             })
         })
         .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+    Ok(rows)
+}
+
+pub fn model_sources(
+    conn: &Connection,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+    mode: CostMode,
+) -> Result<Vec<ModelSourceRow>, String> {
+    let cost = cost_expr(mode);
+    let range = range_clause(since_ms, until_ms);
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT agent, model, COALESCE(SUM({cost}),0),
+                    COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+                    COALESCE(SUM(cache_creation_5m + cache_creation_1h),0),
+                    COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(total_tokens),0), COALESCE(SUM(request_count),0)
+             FROM entries WHERE {range} GROUP BY agent, model ORDER BY 3 DESC, agent, model"
+        ))
+        .map_err(|error| error.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(ModelSourceRow {
+                agent: row.get(0)?,
+                raw_model_id: row.get(1)?,
+                display_name: None,
+                cost: row.get(2)?,
+                input_tokens: row.get(3)?,
+                output_tokens: row.get(4)?,
+                cache_creation_tokens: row.get(5)?,
+                cache_read_tokens: row.get(6)?,
+                total_tokens: row.get(7)?,
+                requests: row.get(8)?,
+                priced: true,
+                cache_read_ratio: None,
+                cache_net_savings: None,
+            })
+        })
+        .map_err(|error| error.to_string())?
         .filter_map(Result::ok)
         .collect();
     Ok(rows)
@@ -291,6 +358,8 @@ pub fn session_models(
         .query_map(params![agent, session_id, since_ms, until_ms], |row| {
             Ok(ModelRow {
                 model: row.get(0)?,
+                display_name: None,
+                sources: Vec::new(),
                 cost: row.get(1)?,
                 input_tokens: row.get(2)?,
                 output_tokens: row.get(3)?,
@@ -299,6 +368,8 @@ pub fn session_models(
                 total_tokens: row.get(6)?,
                 requests: row.get(7)?,
                 priced: true,
+                cache_read_ratio: None,
+                cache_net_savings: None,
             })
         })
         .map_err(|e| e.to_string())?
@@ -477,13 +548,28 @@ pub fn projects(
     mode: CostMode,
     limit: i64,
 ) -> Result<Vec<ProjectRow>, String> {
+    projects_sorted(conn, since_ms, until_ms, mode, limit, crate::primary_metric::PrimaryMetric::Cost)
+}
+
+pub fn projects_sorted(
+    conn: &Connection,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+    mode: CostMode,
+    limit: i64,
+    sort_by: crate::primary_metric::PrimaryMetric,
+) -> Result<Vec<ProjectRow>, String> {
     let cost = cost_expr(mode);
     let range = range_clause(since_ms, until_ms);
+    let order = match sort_by {
+        crate::primary_metric::PrimaryMetric::Tokens => "3 DESC, project COLLATE BINARY ASC",
+        crate::primary_metric::PrimaryMetric::Cost => "2 DESC, project COLLATE BINARY ASC",
+    };
     let mut stmt = conn
         .prepare(&format!(
             "SELECT project, COALESCE(SUM({cost}),0), COALESCE(SUM(total_tokens),0), COALESCE(SUM(request_count),0),
                     COUNT(DISTINCT agent || ':' || session_id)
-             FROM entries WHERE {range} GROUP BY project ORDER BY 2 DESC LIMIT ?1"
+             FROM entries WHERE {range} GROUP BY project ORDER BY {order} LIMIT ?1"
         ))
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -774,6 +860,7 @@ fn blocks_for_agent(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     fn test_db() -> Connection {
         crate::db::open(std::path::Path::new(":memory:")).unwrap()
@@ -797,6 +884,63 @@ mod tests {
             params![agent, session, project, model, timestamp_ms, requests],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn model_source_rows_keep_agent_and_raw_id_without_changing_summary_totals() {
+        let conn = test_db();
+        add_usage(&conn, "codex", "codex-session", "project", "shared-model", 1000, 1);
+        add_usage(&conn, "qoder", "qoder-session", "project", "shared-model", 2000, 1);
+        add_usage(&conn, "qoder", "qoder-session", "project", "qoder-model", 3000, 1);
+        let summary = models(&conn, None, None, CostMode::Auto).unwrap();
+        let sources = model_sources(&conn, None, None, CostMode::Auto).unwrap();
+        let shared = summary.iter().find(|row| row.model == "shared-model").unwrap();
+        assert_eq!(shared.total_tokens, 200);
+        assert_eq!(shared.cost, 4.0);
+        assert_eq!(
+            sources.iter().map(|row| row.total_tokens).sum::<i64>(),
+            summary.iter().map(|row| row.total_tokens).sum::<i64>(),
+        );
+        assert_eq!(
+            sources.iter().map(|row| row.cost).sum::<f64>(),
+            summary.iter().map(|row| row.cost).sum::<f64>(),
+        );
+        let shared_sources = sources.iter()
+            .filter(|row| row.raw_model_id == "shared-model")
+            .map(|row| row.agent.as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(shared_sources, BTreeSet::from(["codex", "qoder"]));
+        assert_eq!(
+            sources.iter()
+                .filter(|row| row.agent == "qoder" && row.raw_model_id != "shared-model")
+                .count(),
+            1,
+        );
+    }
+
+    #[test]
+    fn primary_metric_project_ranking_limits_after_sort_and_has_stable_ties() {
+        use crate::primary_metric::PrimaryMetric;
+        let conn = test_db();
+        for index in 1..=7 {
+            let project = format!("project-{index}");
+            add_usage(&conn, "codex", &project, &project, "unpriced", index * 1000, 1);
+            let tokens = if index == 7 { 100_000 } else { 1000 };
+            let cost = if index == 7 { 0.01 } else { index as f64 };
+            conn.execute("UPDATE entries SET total_tokens=?1, cost_usd=?2, calculated_cost=?2 WHERE project=?3", params![tokens, cost, project]).unwrap();
+        }
+        let tokens = projects_sorted(&conn, None, None, CostMode::Auto, 6, PrimaryMetric::Tokens).unwrap();
+        assert_eq!(tokens.iter().map(|row| row.project.as_str()).collect::<Vec<_>>(), ["project-7", "project-1", "project-2", "project-3", "project-4", "project-5"]);
+        let costs = projects(&conn, None, None, CostMode::Auto, 6).unwrap();
+        assert_eq!(costs.iter().map(|row| row.project.as_str()).collect::<Vec<_>>(), ["project-6", "project-5", "project-4", "project-3", "project-2", "project-1"]);
+        let latest = projects_sorted(&conn, Some(7000), Some(7001), CostMode::Auto, 6, PrimaryMetric::Tokens).unwrap();
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest[0].total_tokens, 100_000);
+        assert!(projects_sorted(&conn, Some(8000), None, CostMode::Auto, 6, PrimaryMetric::Tokens).unwrap().is_empty());
+        conn.execute("UPDATE entries SET cost_usd=0, calculated_cost=0", []).unwrap();
+        assert_eq!(projects_sorted(&conn, None, None, CostMode::Auto, 6, PrimaryMetric::Tokens).unwrap()[0].project, "project-7");
+        assert_eq!(projects(&conn, None, None, CostMode::Auto, 6).unwrap()[0].project, "project-1");
+        assert!(serde_json::from_str::<PrimaryMetric>(r#""cost DESC; DROP TABLE entries""#).is_err());
     }
 
     #[test]

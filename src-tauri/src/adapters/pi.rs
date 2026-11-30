@@ -41,10 +41,14 @@ pub fn data_dirs() -> Vec<PathBuf> {
 }
 
 pub fn collect_files() -> Vec<PathBuf> {
+    collect_files_in(&data_dirs())
+}
+
+pub fn collect_files_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for dir in data_dirs() {
+    for dir in dirs {
         util::walk_files(
-            &dir,
+            dir,
             &|p| p.extension().is_some_and(|e| e == "jsonl") && !is_subagent_artifact(p),
             &mut files,
         );
@@ -275,6 +279,8 @@ fn usage_from_line(value: &Value, project: &str, session_id: &str) -> Option<Usa
             cache_creation_5m: cache_write,
             cache_creation_1h: 0,
             cache_read_tokens: cache_read,
+            cache_usage_known: ["input", "cacheRead", "cacheWrite"].iter().all(|key| usage.get(*key).and_then(Value::as_u64).is_some()),
+            cache_write_tier_known: false,
             cost_usd: cost,
             dedup_key: Some(dedup_key),
         },

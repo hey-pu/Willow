@@ -1,11 +1,17 @@
 pub mod adapters;
 pub mod aggregate;
+pub mod backup;
+pub mod budgets;
+pub mod cache_metrics;
 pub mod cost;
 pub mod db;
 pub mod discovery;
 #[cfg(target_os = "macos")]
 pub mod notch;
 pub mod pricing;
+pub mod pricing_rules;
+pub mod reports;
+pub mod subscriptions;
 pub mod types;
 #[cfg(windows)]
 mod legacy_web_storage;
@@ -13,12 +19,17 @@ mod legacy_web_storage;
 mod legacy_webkit_storage;
 mod migration;
 mod token_units;
+pub mod primary_metric;
+pub mod live_tokens;
+pub mod usage_watcher;
+pub mod model_names;
 mod updates;
 #[cfg(windows)]
 mod windows_autostart;
 #[cfg(windows)]
 mod windows_widget;
 use token_units::TokenUnit;
+use primary_metric::PrimaryMetric;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -29,6 +40,8 @@ use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+#[cfg(not(windows))]
+use tauri_plugin_notification::NotificationExt;
 #[cfg(target_os = "macos")]
 use tauri::utils::config::WindowEffectsConfig;
 #[cfg(target_os = "macos")]
@@ -65,9 +78,13 @@ struct Settings {
     /// UI language ("en" | "zh"), for the tray tooltip.
     language: String,
     token_unit: TokenUnit,
+    primary_metric: PrimaryMetric,
+    model_display_names: model_names::ModelDisplayNames,
     qoder_cn_recording: bool,
     qoder_cn_env_owned: bool,
     qoder_cn_previous_env: Option<String>,
+    source_dirs: std::collections::BTreeMap<String, Vec<PathBuf>>,
+    collection_initialized: bool,
     #[cfg(windows)]
     usage_widget_enabled: bool,
     #[cfg(windows)]
@@ -83,9 +100,13 @@ impl Default for Settings {
             cost_mode: "auto".to_string(),
             language: "en".to_string(),
             token_unit: TokenUnit::Chinese,
+            primary_metric: PrimaryMetric::Tokens,
+            model_display_names: model_names::ModelDisplayNames::new(),
             qoder_cn_recording: false,
             qoder_cn_env_owned: false,
             qoder_cn_previous_env: None,
+            source_dirs: std::collections::BTreeMap::new(),
+            collection_initialized: false,
             #[cfg(windows)]
             usage_widget_enabled: true,
             #[cfg(windows)]
@@ -159,10 +180,13 @@ fn settings_path(cache_dir: &Path) -> PathBuf {
 }
 
 fn load_settings(cache_dir: &Path) -> Settings {
-    let settings: Settings = std::fs::read_to_string(settings_path(cache_dir))
+    let mut settings: Settings = std::fs::read_to_string(settings_path(cache_dir))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
+    if model_names::validate_display_names(&settings.model_display_names).is_err() {
+        settings.model_display_names.clear();
+    }
     #[cfg(windows)]
     {
         let mut settings = settings;
@@ -183,6 +207,27 @@ fn save_settings(cache_dir: &Path, settings: &Settings) {
     }
 }
 
+fn legacy_collection_profile(cache_dir: &Path, database_existed: bool) -> Result<bool, String> {
+    match std::fs::read(settings_path(cache_dir)) {
+        Ok(bytes) => {
+            let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|failure| failure.to_string())?;
+            let object = value.as_object().ok_or("Invalid Willow settings")?;
+            Ok(!object.contains_key("collectionInitialized"))
+        }
+        Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => Ok(database_existed),
+        Err(failure) => Err(failure.to_string()),
+    }
+}
+
+fn initialize_collection_settings(settings: &mut Settings, conn: &rusqlite::Connection, legacy: bool) -> Result<(), String> {
+    if backup::waiting_for_collection(conn)? {
+        settings.collection_initialized = false;
+    } else if legacy || backup::has_user_data(conn)? {
+        settings.collection_initialized = true;
+    }
+    Ok(())
+}
+
 fn parse_mode(mode: Option<String>) -> CostMode {
     CostMode::from_str(mode.as_deref().unwrap_or("auto"))
 }
@@ -193,9 +238,15 @@ fn run_scan(app: &AppHandle) -> Result<db::ScanStats, String> {
     let state = app.state::<AppState>();
     let stats = {
         let _scan_guard = lock(&state.scan_lock);
+        if !state.settings().collection_initialized
+            || backup::waiting_for_collection(&lock(&state.conn))?
+        {
+            return Ok(db::ScanStats::default());
+        }
         let pricing = state.pricing();
         let progress_app = app.clone();
-        db::scan_all(&state.conn, &pricing, move |done, total| {
+        let settings = state.settings();
+        db::scan_with_sources(&state.conn, &pricing, &settings.source_dirs, move |done, total| {
             let _ = progress_app.emit(
                 "scan-progress",
                 serde_json::json!({ "done": done, "total": total }),
@@ -205,10 +256,12 @@ fn run_scan(app: &AppHandle) -> Result<db::ScanStats, String> {
     // Always settle the progress indicator, also after a failed scan.
     let _ = app.emit("scan-progress", serde_json::json!({ "done": 0, "total": 0 }));
     let stats = stats?;
-    update_tray_title(app);
     if stats.changed() {
         let _ = app.emit("usage-updated", ());
     }
+    let _ = evaluate_budgets(app);
+    let _ = app.emit("sources-updated", ());
+    update_tray_title(app);
     Ok(stats)
 }
 
@@ -217,6 +270,135 @@ async fn refresh_data(app: AppHandle) -> Result<db::ScanStats, String> {
     tauri::async_runtime::spawn_blocking(move || run_scan(&app))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(async)]
+fn get_backup_status(state: tauri::State<AppState>) -> Result<backup::Status, String> {
+    let conn = lock(&state.conn);
+    Ok(backup::Status {
+        collection_ready: state.settings().collection_initialized && !backup::waiting_for_collection(&conn)?,
+        can_restore: backup::can_restore(&conn)?,
+        restored_pending_collection: backup::waiting_for_collection(&conn)?,
+        recovery_pending: backup::recovery_pending(&conn)?,
+    })
+}
+
+#[tauri::command]
+async fn confirm_start_collection(app: AppHandle) -> Result<db::ScanStats, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        {
+            let state = app.state::<AppState>();
+            let _scan_guard = lock(&state.scan_lock);
+            let mut conn = lock(&state.conn);
+            let recovered = backup::complete_pending(&mut conn, &state.cache_dir)?.is_some();
+            let mut settings = lock(&state.settings);
+            let mut next = if recovered { load_settings(&state.cache_dir) } else { settings.clone() };
+            next.collection_initialized = true;
+            backup::write_settings(&state.cache_dir, &next)?;
+            backup::confirm_collection(&conn)?;
+            *settings = next;
+        }
+        let _ = app.emit("collection-status-changed", ());
+        run_scan(&app)
+    }).await.map_err(|failure| failure.to_string())?
+}
+
+#[tauri::command(async)]
+fn get_restored_backup_preferences(state: tauri::State<AppState>) -> Result<Option<backup::Preferences>, String> {
+    backup::restored_preferences(&lock(&state.conn))
+}
+
+#[tauri::command(async)]
+fn acknowledge_restored_backup_preferences(state: tauri::State<AppState>) -> Result<(), String> {
+    backup::acknowledge_preferences(&lock(&state.conn))
+}
+
+#[tauri::command(async)]
+fn create_usage_backup(
+    app: AppHandle,
+    state: tauri::State<AppState>,
+    appearance: backup::Appearance,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let name = format!("Willow-{}.willowbackup", chrono::Local::now().format("%Y-%m-%d"));
+    let destination = app.dialog().file()
+        .set_file_name(name)
+        .add_filter("Willow backup", &["willowbackup"])
+        .blocking_save_file();
+    let Some(destination) = destination else {
+        return Ok(None);
+    };
+    let path = destination.into_path().map_err(|failure| failure.to_string())?;
+    let _scan_guard = lock(&state.scan_lock);
+    let conn = lock(&state.conn);
+    let settings = lock(&state.settings);
+    if subscriptions::get(&conn)?.is_none() {
+        return Err("Subscription migration is still pending. Wait for Settings to finish loading before creating a backup.".into());
+    }
+    let preferences = backup::Preferences::capture(&settings, appearance)?;
+    let catalog = backup::read_catalog(&state.cache_dir)?;
+    backup::create_with_catalog(&conn, &preferences, &path, catalog.as_deref())?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+#[tauri::command(async)]
+fn preview_usage_backup(app: AppHandle) -> Result<Option<backup::Selection>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let source = app.dialog().file()
+        .add_filter("Willow backup", &["willowbackup"])
+        .blocking_pick_file();
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    let path = source.into_path().map_err(|failure| failure.to_string())?;
+    let prepared = backup::prepare(&path)?;
+    Ok(Some(backup::Selection {
+        path: path.to_string_lossy().into_owned(),
+        preview: prepared.preview,
+    }))
+}
+
+#[tauri::command(async)]
+fn restore_usage_backup(
+    app: AppHandle,
+    state: tauri::State<AppState>,
+    path: String,
+    backup_id: String,
+) -> Result<backup::Preferences, String> {
+    let prepared = backup::prepare(Path::new(&path))?;
+    let result = {
+        let _scan_guard = lock(&state.scan_lock);
+        let mut conn = lock(&state.conn);
+        let mut settings = lock(&state.settings);
+        let result = backup::restore(&mut conn, &state.cache_dir, &settings, &prepared, &backup_id);
+        if backup::waiting_for_collection(&conn)? {
+            settings.collection_initialized = false;
+            let prices = PricingMap::load(Some(state.cache_dir.clone()))
+                .with_rules(pricing_rules::load(&conn)?)
+                .unwrap_or_else(|_| prepared.pricing.clone());
+            *state.pricing.write().unwrap_or_else(|failure| failure.into_inner()) = Arc::new(prices);
+            *lock(&state.active_blocks) = aggregate::ActiveBlockCache::default();
+        }
+        if result.is_ok() {
+            *settings = load_settings(&state.cache_dir);
+        }
+        result
+    };
+    let settings = state.settings();
+    update_tray_title(&app);
+    let _ = app.emit("usage-updated", ());
+    let _ = app.emit("subscriptions-changed", ());
+    let _ = app.emit("budget-updated", ());
+    let _ = app.emit("sources-updated", ());
+    let _ = app.emit("collection-status-changed", ());
+    let _ = app.emit("token-unit-changed", settings.token_unit);
+    let _ = app.emit("primary-metric-changed", settings.primary_metric);
+    let _ = app.emit("model-display-names-changed", ());
+    let _ = app.emit("cost-mode-changed", settings.cost_mode);
+    if let Ok(status) = pricing_status(&app) {
+        let _ = app.emit("pricing-updated", status);
+    }
+    result
 }
 
 /// Render today's usage next to the menu bar icon (macOS), according to
@@ -297,6 +479,84 @@ fn set_token_unit(app: AppHandle, state: tauri::State<AppState>, unit: TokenUnit
 }
 
 #[tauri::command]
+fn get_primary_metric(state: tauri::State<AppState>) -> PrimaryMetric {
+    state.settings().primary_metric
+}
+
+fn persist_primary_metric(directory: &Path, settings: &mut Settings, metric: PrimaryMetric) -> Result<(), String> {
+    let mut next = settings.clone();
+    next.primary_metric = metric;
+    let json = serde_json::to_string_pretty(&next).map_err(|error| error.to_string())?;
+    std::fs::write(settings_path(directory), json).map_err(|error| error.to_string())?;
+    *settings = next;
+    Ok(())
+}
+
+#[tauri::command]
+fn set_primary_metric(app: AppHandle, state: tauri::State<AppState>, metric: PrimaryMetric) -> Result<(), String> {
+    persist_primary_metric(&state.cache_dir, &mut lock(&state.settings), metric)?;
+    let _ = app.emit("primary-metric-changed", metric);
+    Ok(())
+}
+
+fn persist_model_display_name(
+    directory: &Path,
+    settings: &mut Settings,
+    agent: &str,
+    raw_model_id: &str,
+    value: &str,
+) -> Result<Option<String>, String> {
+    let mut next = settings.clone();
+    let normalized = model_names::set_display_name(
+        &mut next.model_display_names,
+        agent,
+        raw_model_id,
+        value,
+    )?;
+    backup::write_settings(directory, &next)?;
+    *settings = next;
+    Ok(normalized)
+}
+
+#[tauri::command]
+fn set_model_display_name(
+    app: AppHandle,
+    state: tauri::State<AppState>,
+    agent: String,
+    raw_model_id: String,
+    display_name: String,
+) -> Result<Option<String>, String> {
+    let exists = {
+        let conn = lock(&state.conn);
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM entries WHERE agent = ?1 AND model = ?2)",
+            rusqlite::params![agent, raw_model_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(|error| error.to_string())?
+    };
+    if !exists {
+        return Err("This source model is no longer available. Refresh the model list.".into());
+    }
+    let normalized = persist_model_display_name(
+        &state.cache_dir,
+        &mut lock(&state.settings),
+        &agent,
+        &raw_model_id,
+        &display_name,
+    )?;
+    let _ = app.emit(
+        "model-display-names-changed",
+        serde_json::json!({
+            "agent": agent,
+            "rawModelId": raw_model_id,
+            "displayName": normalized,
+        }),
+    );
+    Ok(normalized)
+}
+
+#[tauri::command]
 fn get_cost_mode(state: tauri::State<AppState>) -> String {
     state.settings().cost_mode
 }
@@ -374,22 +634,43 @@ fn spawn_usage_watcher(handle: AppHandle) {
     use notify::{RecursiveMode, Watcher};
     use std::sync::mpsc::RecvTimeoutError;
     std::thread::spawn(move || {
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
         let Ok(mut watcher) = notify::recommended_watcher(
             move |res: Result<notify::Event, notify::Error>| {
-                if res.is_ok() {
-                    let _ = tx.send(());
-                }
+                let reset = match res {
+                    Ok(event) => event.kind.is_remove(),
+                    Err(_) => true,
+                };
+                let _ = tx.send(reset);
             },
         ) else {
             return;
         };
         let mut watched: HashSet<PathBuf> = HashSet::new();
         let mut last_dir_check: Option<Instant> = None;
+        let mut last_fallback_scan = Instant::now();
         loop {
-            if last_dir_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+            if last_fallback_scan.elapsed() >= Duration::from_secs(60) {
+                for directory in watched.drain() {
+                    let _ = watcher.unwatch(&directory);
+                }
+                last_dir_check = None;
+                let _ = run_scan(&handle);
+                last_fallback_scan = Instant::now();
+            }
+            if last_dir_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
                 let before = watched.len();
-                for dir in adapters::ALL.iter().flat_map(|a| (a.data_dirs)()) {
+                let state = handle.state::<AppState>();
+                let settings = state.settings();
+                let desired: HashSet<PathBuf> = adapters::ALL.iter().flat_map(|a| (a.data_dirs)())
+                    .chain(settings.source_dirs.values().flatten().cloned())
+                    .map(|dir| std::fs::canonicalize(&dir).unwrap_or(dir))
+                    .collect();
+                for dir in watched.difference(&desired).cloned().collect::<Vec<_>>() {
+                    let _ = watcher.unwatch(&dir);
+                    watched.remove(&dir);
+                }
+                for dir in desired {
                     if !watched.contains(&dir)
                         && watcher.watch(&dir, RecursiveMode::Recursive).is_ok()
                     {
@@ -402,14 +683,15 @@ fn spawn_usage_watcher(handle: AppHandle) {
                 }
                 last_dir_check = Some(Instant::now());
             }
-            match rx.recv_timeout(Duration::from_secs(60)) {
-                Ok(()) => {
-                    // Debounce: wait for 2s of quiet, but rescan at least
-                    // every 10s while an agent keeps writing.
-                    let deadline = Instant::now() + Duration::from_secs(10);
-                    while Instant::now() < deadline
-                        && rx.recv_timeout(Duration::from_secs(2)).is_ok()
-                    {}
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(mut reset) => {
+                    reset = usage_watcher::merge_events(&rx, reset);
+                    if reset {
+                        for directory in watched.drain() {
+                            let _ = watcher.unwatch(&directory);
+                        }
+                        last_dir_check = None;
+                    }
                     let _ = run_scan(&handle);
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -430,6 +712,7 @@ fn spawn_clock_and_display_monitor(handle: AppHandle) {
             let today = chrono::Local::now().date_naive();
             if today != day {
                 day = today;
+                let _ = evaluate_budgets(&handle);
                 update_tray_title(&handle);
                 let _ = handle.emit("usage-updated", ());
             }
@@ -490,8 +773,12 @@ struct PricingStatus {
 
 fn pricing_status(app: &AppHandle) -> Result<PricingStatus, String> {
     let state = app.state::<AppState>();
-    let pricing = state.pricing();
-    let unpriced_models = db::unpriced_models(&lock(&state.conn), &pricing)?;
+    let (pricing, unpriced_models) = {
+        let conn = lock(&state.conn);
+        let pricing = state.pricing();
+        let unpriced = db::unpriced_models(&conn, &pricing)?;
+        (pricing, unpriced)
+    };
     let rt = lock(&state.pricing_rt);
     Ok(PricingStatus {
         source: if pricing.fetched_at_ms.is_some() { "online" } else { "snapshot" },
@@ -518,26 +805,192 @@ fn refresh_pricing_blocking(app: &AppHandle) {
     if let Ok(status) = pricing_status(app) {
         let _ = app.emit("pricing-updated", status);
     }
-    let result = PricingMap::refresh_online(&state.cache_dir);
-    if result.is_ok() {
-        let fresh = Arc::new(PricingMap::load(Some(state.cache_dir.clone())));
-        *state.pricing.write().unwrap_or_else(|e| e.into_inner()) = fresh;
-    }
+    let result = refresh_pricing_catalog(&state, PricingMap::refresh_online_with_rules);
     {
         let mut rt = lock(&state.pricing_rt);
         rt.refreshing = false;
         rt.last_error = result.err();
     }
-    // The scan re-prices stored usage when the fingerprint changed.
     let _ = run_scan(app);
+    let _ = app.emit("usage-updated", ());
     if let Ok(status) = pricing_status(app) {
         let _ = app.emit("pricing-updated", status);
     }
 }
 
+fn refresh_pricing_catalog(
+    state: &AppState,
+    fetch: impl FnOnce(&Path, &[pricing_rules::PriceRule]) -> Result<usize, String>,
+) -> Result<usize, String> {
+    let _scan_guard = lock(&state.scan_lock);
+    let rules = {
+        let conn = lock(&state.conn);
+        pricing_rules::load(&conn)?
+    };
+    fetch(&state.cache_dir, &rules)?;
+    let fresh = PricingMap::load(Some(state.cache_dir.clone())).with_rules(rules)?;
+    let count = fresh.model_count();
+    let mut conn = lock(&state.conn);
+    pricing_rules::save(&mut conn, &fresh)?;
+    *state.pricing.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(fresh);
+    Ok(count)
+}
+
 #[tauri::command(async)]
 fn get_pricing_status(app: AppHandle) -> Result<PricingStatus, String> {
     pricing_status(&app)
+}
+
+#[tauri::command(async)]
+fn get_price_rules(state: tauri::State<AppState>) -> Result<Vec<pricing_rules::PriceRule>, String> {
+    pricing_rules::load(&lock(&state.conn))
+}
+
+#[tauri::command(async)]
+fn preview_price_rules(
+    state: tauri::State<AppState>,
+    rules: Vec<pricing_rules::PriceRule>,
+) -> Result<pricing_rules::PricePreview, String> {
+    let _scan_guard = lock(&state.scan_lock);
+    let conn = lock(&state.conn);
+    let pricing = (*state.pricing()).clone().with_rules(rules)?;
+    pricing_rules::preview(&conn, &pricing)
+}
+
+#[tauri::command(async)]
+fn save_price_rules(
+    app: AppHandle,
+    state: tauri::State<AppState>,
+    rules: Vec<pricing_rules::PriceRule>,
+) -> Result<pricing_rules::PricePreview, String> {
+    let result = {
+        let _scan_guard = lock(&state.scan_lock);
+        let pricing = (*state.pricing()).clone().with_rules(rules)?;
+        let mut conn = lock(&state.conn);
+        let result = pricing_rules::save(&mut conn, &pricing)?;
+        *state.pricing.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(pricing);
+        drop(conn);
+        result
+    };
+    let _ = evaluate_budgets(&app);
+    update_tray_title(&app);
+    let _ = app.emit("usage-updated", ());
+    if let Ok(status) = pricing_status(&app) {
+        let _ = app.emit("pricing-updated", status);
+    }
+    Ok(result)
+}
+
+fn evaluate_budgets(app: &AppHandle) -> Result<Vec<budgets::Usage>, String> {
+    evaluate_budget_rules(app, None)
+}
+
+fn evaluate_budget_rules(app: &AppHandle, budgets: Option<Vec<budgets::Budget>>) -> Result<Vec<budgets::Usage>, String> {
+    let state = app.state::<AppState>();
+    let (usage, notices) = {
+        let _scan_guard = lock(&state.scan_lock);
+        let pricing = state.pricing();
+        budgets::evaluate(&mut lock(&state.conn), &pricing, chrono::Local::now(), budgets)?
+    };
+    if !notices.is_empty() {
+        let _ = app.emit("budget-updated", ());
+        let language = state.settings().language;
+        let failures = budgets::deliver_notices(&notices, |notice| {
+            let (title, body) = budgets::notification_message(notice, &language);
+            send_budget_notification(app, title, &body)
+        });
+        if !failures.is_empty() {
+            if let Err(error) = budgets::record_notification_errors(&mut lock(&state.conn), &failures) {
+                eprintln!("Could not record budget notification failure: {error}");
+            }
+            let _ = app.emit("budget-updated", ());
+        }
+    }
+    Ok(usage)
+}
+
+#[cfg(windows)]
+fn send_budget_notification(app: &AppHandle, title: &str, body: &str) -> Result<(), String> {
+    let executable = tauri::utils::platform::current_exe().map_err(|error| error.to_string())?;
+    let directory = executable.parent().ok_or("Cannot determine application directory")?;
+    let mut notification = notify_rust::Notification::new();
+    notification.summary(title).body(body).auto_icon();
+    if !directory.ends_with(Path::new("target").join("debug"))
+        && !directory.ends_with(Path::new("target").join("release"))
+    {
+        notification.app_id(&app.config().identifier);
+    }
+    notification.show().map(|_| ()).map_err(|error| error.to_string())
+}
+
+#[cfg(not(windows))]
+fn send_budget_notification(app: &AppHandle, title: &str, body: &str) -> Result<(), String> {
+    app.notification().builder().title(title).body(body).show().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn get_budget_state(app: AppHandle, state: tauri::State<AppState>) -> Result<(budgets::State, Vec<budgets::Usage>), String> {
+    let usage = evaluate_budgets(&app)?;
+    Ok((budgets::load(&lock(&state.conn))?, usage))
+}
+
+#[tauri::command]
+fn save_budgets(app: AppHandle, budgets: Vec<budgets::Budget>) -> Result<(), String> {
+    evaluate_budget_rules(&app, Some(budgets))?;
+    let _ = app.emit("budget-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn mark_budget_notices_read(app: AppHandle, state: tauri::State<AppState>) -> Result<(), String> {
+    budgets::mark_read(&mut lock(&state.conn))?;
+    let _ = app.emit("budget-updated", ());
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn get_usage_report(
+    state: tauri::State<AppState>,
+    request: reports::ReportRequest,
+) -> Result<reports::UsageReport, String> {
+    let display_names = state.settings().model_display_names;
+    reports::generate_with_model_names(
+        &lock(&state.conn),
+        &state.pricing(),
+        &request,
+        &display_names,
+    )
+}
+
+#[tauri::command(async)]
+fn render_usage_report(
+    state: tauri::State<AppState>,
+    request: reports::ReportRequest,
+    format: String,
+) -> Result<String, String> {
+    reports::encode(get_usage_report(state, request)?, &format)
+}
+
+#[tauri::command(async)]
+fn export_usage_report(
+    app: AppHandle,
+    state: tauri::State<AppState>,
+    request: reports::ReportRequest,
+    format: String,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let contents = render_usage_report(state, request, format.clone())?;
+    let name = format!("Willow-{}.{}", chrono::Local::now().format("%Y-%m-%d"), format);
+    let destination = app.dialog().file()
+        .set_file_name(name)
+        .add_filter(format.to_uppercase(), &[format.as_str()])
+        .blocking_save_file();
+    let Some(destination) = destination else {
+        return Ok(None);
+    };
+    let path = destination.into_path().map_err(|error| error.to_string())?;
+    reports::write_file(&path, &contents)?;
+    Ok(Some(path.to_string_lossy().into_owned()))
 }
 
 #[tauri::command]
@@ -570,6 +1023,29 @@ fn spawn_pricing_auto_refresh(handle: AppHandle) {
 }
 
 #[tauri::command(async)]
+fn get_subscription_state(state: tauri::State<AppState>) -> Result<Option<subscriptions::SubscriptionState>, String> {
+    subscriptions::get(&lock(&state.conn))
+}
+
+#[tauri::command(async)]
+fn save_subscription_state(
+    app: AppHandle,
+    state: tauri::State<AppState>,
+    expected_revision: Option<u64>,
+    plans: serde_json::Value,
+) -> Result<subscriptions::SubscriptionState, String> {
+    let saved = subscriptions::save(&lock(&state.conn), expected_revision, plans)?;
+    let _ = app.emit("subscriptions-changed", ());
+    Ok(saved)
+}
+
+#[tauri::command(async)]
+fn get_live_token_rate(state: tauri::State<AppState>) -> Result<live_tokens::LiveTokenSample, String> {
+    let connection = lock(&state.conn);
+    live_tokens::sample_at(&connection, chrono::Utc::now().timestamp_millis())
+}
+
+#[tauri::command(async)]
 fn get_overview(
     state: tauri::State<AppState>,
     since_ms: Option<i64>,
@@ -599,13 +1075,6 @@ fn get_hourly(
     aggregate::hourly(&lock(&state.conn), since_ms, until_ms, parse_mode(cost_mode))
 }
 
-fn mark_priced(state: &AppState, rows: &mut [aggregate::ModelRow]) {
-    let pricing = state.pricing();
-    for row in rows {
-        row.priced = pricing.is_priced(&row.model);
-    }
-}
-
 #[tauri::command(async)]
 fn get_models(
     state: tauri::State<AppState>,
@@ -613,8 +1082,40 @@ fn get_models(
     until_ms: Option<i64>,
     cost_mode: Option<String>,
 ) -> Result<Vec<aggregate::ModelRow>, String> {
-    let mut rows = aggregate::models(&lock(&state.conn), since_ms, until_ms, parse_mode(cost_mode))?;
-    mark_priced(&state, &mut rows);
+    let display_names = state.settings().model_display_names;
+    let conn = lock(&state.conn);
+    let mode = parse_mode(cost_mode);
+    let mut rows = aggregate::models(&conn, since_ms, until_ms, mode)?;
+    reports::enrich_models(
+        &conn, &state.pricing(), &mut rows,
+        reports::QueryScope { since_ms, until_ms, ..Default::default() }, None,
+    )?;
+    let mut sources = aggregate::model_sources(&conn, since_ms, until_ms, mode)?;
+    reports::enrich_model_sources(
+        &conn,
+        &state.pricing(),
+        &mut sources,
+        reports::QueryScope { since_ms, until_ms, ..Default::default() },
+    )?;
+    let mut sources_by_model = std::collections::BTreeMap::<String, Vec<aggregate::ModelSourceRow>>::new();
+    for mut source in sources {
+        source.display_name = model_names::get_display_name(
+            &display_names,
+            &source.agent,
+            &source.raw_model_id,
+        )
+        .map(str::to_string);
+        sources_by_model.entry(source.raw_model_id.clone()).or_default().push(source);
+    }
+    for row in &mut rows {
+        row.sources = sources_by_model.remove(&row.model).unwrap_or_default();
+        let Some(shared_name) = row.sources.first().and_then(|source| source.display_name.as_ref()) else {
+            continue;
+        };
+        if row.sources.iter().all(|source| source.display_name.as_ref() == Some(shared_name)) {
+            row.display_name = Some(shared_name.clone());
+        }
+    }
     Ok(rows)
 }
 
@@ -642,13 +1143,15 @@ fn get_projects(
     until_ms: Option<i64>,
     cost_mode: Option<String>,
     limit: Option<i64>,
+    sort_by: Option<PrimaryMetric>,
 ) -> Result<Vec<aggregate::ProjectRow>, String> {
-    aggregate::projects(
+    aggregate::projects_sorted(
         &lock(&state.conn),
         since_ms,
         until_ms,
         parse_mode(cost_mode),
         limit.unwrap_or(20),
+        sort_by.unwrap_or(PrimaryMetric::Cost),
     )
 }
 
@@ -680,8 +1183,8 @@ fn get_active_block(
     state: tauri::State<AppState>,
     cost_mode: Option<String>,
 ) -> Result<Option<aggregate::Block>, String> {
-    let mut cache = lock(&state.active_blocks);
     let conn = lock(&state.conn);
+    let mut cache = lock(&state.active_blocks);
     cache.get(
         &conn,
         parse_mode(cost_mode),
@@ -748,10 +1251,17 @@ struct SourceInfo {
     detected: bool,
     has_usage: bool,
     variants: Vec<String>,
+    custom_dirs: Vec<String>,
+    capability: String,
+    last_scan_ms: Option<i64>,
+    last_success_ms: Option<i64>,
+    record_count: i64,
+    reason: Option<String>,
 }
 
 #[tauri::command(async)]
 fn get_sources(state: tauri::State<AppState>) -> Vec<SourceInfo> {
+    let settings = state.settings();
     let records = {
         let conn = lock(&state.conn);
         let collected = match conn.prepare("SELECT DISTINCT agent FROM entries") {
@@ -767,14 +1277,27 @@ fn get_sources(state: tauri::State<AppState>) -> Vec<SourceInfo> {
         .iter()
         .map(|adapter| {
             let dirs = (adapter.data_dirs)();
+            let custom_dirs = settings.source_dirs.get(adapter.agent).cloned().unwrap_or_default();
+            let conn = lock(&state.conn);
+            let diagnostic: Option<(i64, Option<i64>, i64, Option<String>)> = conn.query_row(
+                "SELECT last_scan_ms,last_success_ms,file_count,reason FROM source_diagnostics WHERE agent=?1",
+                [adapter.agent], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+            ).ok();
+            let record_count = conn.query_row("SELECT COUNT(*) FROM entries WHERE agent=?1", [adapter.agent], |row| row.get(0)).unwrap_or(0);
             SourceInfo {
                 agent: adapter.agent.to_string(),
                 label: adapter.agent.to_string(),
-                dirs: dirs.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
-                file_count: (adapter.collect_files)().len(),
-                detected: !dirs.is_empty() || records.contains(adapter.agent),
+                dirs: dirs.iter().chain(settings.source_dirs.get(adapter.agent).into_iter().flatten()).map(|p| p.to_string_lossy().into_owned()).collect(),
+                file_count: diagnostic.as_ref().map_or(0, |value| value.2 as usize),
+                detected: !dirs.is_empty() || !custom_dirs.is_empty() || records.contains(adapter.agent),
                 has_usage: records.contains(adapter.agent),
                 variants: Vec::new(),
+                custom_dirs: settings.source_dirs.get(adapter.agent).into_iter().flatten().map(|p| p.to_string_lossy().into_owned()).collect(),
+                capability: "read".to_string(),
+                last_scan_ms: diagnostic.as_ref().map(|value| value.0),
+                last_success_ms: diagnostic.as_ref().and_then(|value| value.1),
+                record_count,
+                reason: diagnostic.and_then(|value| value.3),
             }
         })
         .collect::<Vec<_>>();
@@ -794,11 +1317,64 @@ fn get_sources(state: tauri::State<AppState>) -> Vec<SourceInfo> {
                 detected: true,
                 has_usage: records.contains(detected.agent),
                 variants: detected.variants.iter().map(|s| s.to_string()).collect(),
+                custom_dirs: Vec::new(),
+                capability: "discovery-only".to_string(),
+                last_scan_ms: None,
+                last_success_ms: None,
+                record_count: 0,
+                reason: None,
             });
         }
     }
     sources.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
     sources
+}
+
+#[tauri::command]
+fn add_source_dir(state: tauri::State<AppState>, agent: String, path: String) -> Result<(), String> {
+    let adapter = adapters::by_agent(&agent).ok_or("Unknown source")?;
+    let candidate = PathBuf::from(path);
+    if !candidate.is_dir() { return Err("Choose an existing directory".into()); }
+    let canonical = std::fs::canonicalize(candidate).map_err(|e| e.to_string())?;
+    let _ = adapter;
+    std::fs::read_dir(&canonical).map_err(|e| e.to_string())?;
+    let mut settings = lock(&state.settings);
+    let mut next = settings.clone();
+    let dirs = next.source_dirs.entry(agent).or_default();
+    if !dirs.contains(&canonical) { dirs.push(canonical); }
+    let json = serde_json::to_string_pretty(&next).map_err(|e| e.to_string())?;
+    std::fs::write(settings_path(&state.cache_dir), json).map_err(|e| e.to_string())?;
+    *settings = next;
+    Ok(())
+}
+
+#[tauri::command]
+fn remove_source_dir(state: tauri::State<AppState>, agent: String, path: String) -> Result<(), String> {
+    let target = std::fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(&path));
+    let mut settings = lock(&state.settings);
+    let mut next = settings.clone();
+    if let Some(dirs) = next.source_dirs.get_mut(&agent) {
+        dirs.retain(|dir| dir != &target);
+    }
+    let json = serde_json::to_string_pretty(&next).map_err(|e| e.to_string())?;
+    std::fs::write(settings_path(&state.cache_dir), json).map_err(|e| e.to_string())?;
+    *settings = next;
+    Ok(())
+}
+
+#[tauri::command]
+fn validate_source_dir(agent: String, path: String) -> Result<usize, String> {
+    if adapters::by_agent(&agent).is_none() { return Err("Unknown source".into()); }
+    let canonical = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+    if !canonical.is_dir() { return Err("Choose a directory".into()); }
+    std::fs::read_dir(&canonical).map_err(|e| e.to_string())?;
+    Ok(adapters::collect_files_in(&agent, &[canonical]).len())
+}
+
+#[tauri::command]
+async fn choose_source_dir(app: AppHandle) -> Option<String> {
+    use tauri_plugin_dialog::DialogExt;
+    app.dialog().file().blocking_pick_folder().map(|p| p.to_string())
 }
 
 #[tauri::command]
@@ -924,10 +1500,20 @@ fn get_session_models(
     until_ms: Option<i64>,
     cost_mode: Option<String>,
 ) -> Result<Vec<aggregate::ModelRow>, String> {
+    let display_names = state.settings().model_display_names;
+    let conn = lock(&state.conn);
     let mut rows = aggregate::session_models(
-        &lock(&state.conn), &agent, &session_id, since_ms, until_ms, parse_mode(cost_mode),
+        &conn, &agent, &session_id, since_ms, until_ms, parse_mode(cost_mode),
     )?;
-    mark_priced(&state, &mut rows);
+    reports::enrich_models(
+        &conn, &state.pricing(), &mut rows,
+        reports::QueryScope { since_ms, until_ms, ..Default::default() },
+        Some((&agent, &session_id)),
+    )?;
+    for row in &mut rows {
+        row.display_name = model_names::get_display_name(&display_names, &agent, &row.model)
+            .map(str::to_string);
+    }
     Ok(rows)
 }
 
@@ -1015,7 +1601,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 #[cfg(windows)]
 fn show_migration_error(error: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-    let message: Vec<u16> = format!("无法导入旧版数据。请检查错误后重新启动 Willow。\n\nCould not import previous data. Correct the problem and restart Willow.\n\n{error}\0").encode_utf16().collect();
+    let message: Vec<u16> = format!("Willow 无法打开或升级本地数据。请检查错误后重新启动。\n\nCould not open or upgrade Willow data. Correct the problem and restart.\n\n{error}\0").encode_utf16().collect();
     let title: Vec<u16> = "Willow\0".encode_utf16().collect();
     unsafe { MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR); }
 }
@@ -1030,6 +1616,8 @@ pub fn run() {
     ));
     builder
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_positioner::init())
         .setup(|app| {
             #[cfg(windows)]
@@ -1062,9 +1650,28 @@ pub fn run() {
                     std::io::Error::other(format!("Could not import previous data: {error}"))
                 })?;
             }
-            let conn = db::open(&data_dir.join("tokbar.db")).expect("failed to open database");
-            let pricing = PricingMap::load(Some(data_dir.clone()));
-            let settings = load_settings(&data_dir);
+            let database_existed = data_dir.join("tokbar.db").is_file();
+            let legacy_collection = legacy_collection_profile(&data_dir, database_existed)
+                .map_err(std::io::Error::other)?;
+            if !database_existed && !settings_path(&data_dir).exists() {
+                backup::write_settings(&data_dir, &Settings::default()).map_err(std::io::Error::other)?;
+            }
+            let mut conn = db::open(&data_dir.join("tokbar.db")).map_err(|error| {
+                #[cfg(windows)]
+                show_migration_error(&error);
+                std::io::Error::other(error)
+            })?;
+            backup::complete_pending(&mut conn, &data_dir).map_err(|error| {
+                #[cfg(windows)]
+                show_migration_error(&error);
+                std::io::Error::other(error)
+            })?;
+            let pricing = PricingMap::load(Some(data_dir.clone()))
+                .with_rules(pricing_rules::load(&conn).map_err(std::io::Error::other)?)
+                .map_err(std::io::Error::other)?;
+            let mut settings = load_settings(&data_dir);
+            initialize_collection_settings(&mut settings, &conn, legacy_collection).map_err(std::io::Error::other)?;
+            backup::write_settings(&data_dir, &settings).map_err(std::io::Error::other)?;
             #[cfg(target_os = "macos")]
             let notch_info = notch::detect(
                 objc2::MainThreadMarker::new()
@@ -1090,6 +1697,11 @@ pub fn run() {
             spawn_pricing_auto_refresh(app.handle().clone());
             spawn_usage_watcher(app.handle().clone());
             spawn_clock_and_display_monitor(app.handle().clone());
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let _ = run_scan(&handle);
+                let _ = evaluate_budgets(&handle);
+            });
             Ok(())
         })
         .on_window_event(|window, event| match event {
@@ -1107,9 +1719,19 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             refresh_data,
+            get_backup_status,
+            get_restored_backup_preferences,
+            acknowledge_restored_backup_preferences,
+            confirm_start_collection,
+            create_usage_backup,
+            preview_usage_backup,
+            restore_usage_backup,
             get_legacy_preferences,
             acknowledge_legacy_preferences,
             show_main_window,
+            get_primary_metric,
+            set_primary_metric,
+            set_model_display_name,
             get_token_unit,
             set_token_unit,
             set_tray_mode,
@@ -1123,9 +1745,21 @@ pub fn run() {
             notch_resize,
             get_pricing_status,
             refresh_pricing,
+            get_price_rules,
+            preview_price_rules,
+            save_price_rules,
+            get_budget_state,
+            save_budgets,
+            mark_budget_notices_read,
+            get_usage_report,
+            render_usage_report,
+            export_usage_report,
             get_qoder_cn_recording,
             set_qoder_cn_recording,
             get_session_models,
+            get_subscription_state,
+            save_subscription_state,
+            get_live_token_rate,
             get_overview,
             get_daily,
             get_hourly,
@@ -1138,6 +1772,10 @@ pub fn run() {
             get_projects,
             get_blocks,
             get_sources,
+            add_source_dir,
+            remove_source_dir,
+            validate_source_dir,
+            choose_source_dir,
             updates::check_for_app_update,
             updates::get_app_release,
             updates::open_app_release,
@@ -1151,6 +1789,72 @@ pub fn run() {
 #[cfg(test)]
 mod token_setting_tests {
     use super::*;
+
+    fn pricing_refresh_state(directory: &Path) -> AppState {
+        AppState {
+            conn: Mutex::new(db::open(&directory.join("pricing-refresh.sqlite")).unwrap()),
+            active_blocks: Mutex::new(aggregate::ActiveBlockCache::default()),
+            pricing: RwLock::new(Arc::new(PricingMap::load(None))),
+            pricing_rt: Mutex::new(PricingRuntime::default()),
+            cache_dir: directory.to_path_buf(),
+            settings: Mutex::new(Settings::default()),
+            scan_lock: Mutex::new(()),
+            notch_info: Mutex::new(NotchInfo::default()),
+        }
+    }
+
+    #[test]
+    fn pricing_refresh_releases_database_before_fetch_and_reacquires_for_save() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = pricing_refresh_state(directory.path());
+        let count = refresh_pricing_catalog(&state, |_, _| {
+            let conn = state.conn.try_lock().expect("price fetch must not hold the database lock");
+            assert!(backup::can_restore(&conn).unwrap());
+            Ok(0)
+        }).unwrap();
+        assert!(count > 0);
+        let conn = state.conn.try_lock().unwrap();
+        let saved: String = conn.query_row(
+            "SELECT value FROM meta WHERE key = 'pricing_fingerprint'", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(saved, state.pricing().fingerprint());
+    }
+
+    #[test]
+    fn pricing_refresh_failed_fetch_keeps_database_and_catalog_available() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = pricing_refresh_state(directory.path());
+        let original = state.pricing();
+        let result = refresh_pricing_catalog(&state, |_, _| {
+            assert!(state.conn.try_lock().is_ok(), "failed downloads must not block database readers");
+            Err("offline fixture".into())
+        });
+        assert_eq!(result.unwrap_err(), "offline fixture");
+        assert!(Arc::ptr_eq(&original, &state.pricing()));
+        assert!(backup::can_restore(&state.conn.try_lock().unwrap()).unwrap());
+        assert!(state.scan_lock.try_lock().is_ok());
+    }
+
+    #[test]
+    fn collection_gate_distinguishes_fresh_installation_empty_upgrade_and_restore() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(!legacy_collection_profile(directory.path(), false).unwrap());
+        assert!(legacy_collection_profile(directory.path(), true).unwrap());
+        std::fs::write(settings_path(directory.path()), r#"{"language":"zh"}"#).unwrap();
+        assert!(legacy_collection_profile(directory.path(), false).unwrap());
+        let conn = db::open(&directory.path().join("empty.sqlite")).unwrap();
+        let mut settings = load_settings(directory.path());
+        initialize_collection_settings(&mut settings, &conn, true).unwrap();
+        assert!(settings.collection_initialized);
+        backup::write_settings(directory.path(), &Settings::default()).unwrap();
+        assert!(!legacy_collection_profile(directory.path(), true).unwrap());
+        let mut fresh = load_settings(directory.path());
+        initialize_collection_settings(&mut fresh, &conn, false).unwrap();
+        assert!(!fresh.collection_initialized);
+        conn.execute("INSERT INTO meta VALUES ('backup_waiting_for_collection','1')", []).unwrap();
+        initialize_collection_settings(&mut settings, &conn, true).unwrap();
+        assert!(!settings.collection_initialized);
+    }
     #[cfg(windows)]
     #[test]
     fn widget_upgrade_enables_once_and_keeps_later_opt_out() {
@@ -1176,6 +1880,90 @@ mod token_setting_tests {
         assert!(!load_settings(&directory).usage_widget_enabled);
         std::fs::remove_file(settings_path(&directory)).unwrap();
         std::fs::remove_dir(&directory).unwrap();
+    }
+
+    #[test]
+    fn primary_metric_save_persists_and_preserves_memory_on_write_failure() {
+        let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let directory = std::env::temp_dir().join(format!("willow-primary-metric-{}-{timestamp}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let mut settings = Settings::default();
+        persist_primary_metric(&directory, &mut settings, PrimaryMetric::Cost).unwrap();
+        let restarted: Settings = serde_json::from_slice(&std::fs::read(settings_path(&directory)).unwrap()).unwrap();
+        assert_eq!(restarted.primary_metric, PrimaryMetric::Cost);
+        std::fs::remove_file(settings_path(&directory)).unwrap();
+        std::fs::create_dir(settings_path(&directory)).unwrap();
+        assert!(persist_primary_metric(&directory, &mut settings, PrimaryMetric::Tokens).is_err());
+        assert_eq!(settings.primary_metric, PrimaryMetric::Cost);
+        std::fs::remove_dir(settings_path(&directory)).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn primary_metric_defaults_for_legacy_settings_and_round_trips_independently() {
+        let mut settings: Settings = serde_json::from_str(r#"{"language":"zh","trayMode":"cost","costMode":"display","tokenUnit":"international"}"#).unwrap();
+        assert_eq!(settings.primary_metric, PrimaryMetric::Tokens);
+        settings.primary_metric = PrimaryMetric::Cost;
+        let restored: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored.primary_metric, PrimaryMetric::Cost);
+        assert_eq!(restored.cost_mode, "display");
+        assert_eq!(restored.tray_mode, "cost");
+        assert_eq!(restored.token_unit, TokenUnit::International);
+        assert!(serde_json::from_str::<Settings>(r#"{"primaryMetric":"invalid"}"#).is_err());
+    }
+
+    #[test]
+    fn model_display_name_persistence_round_trips_clears_and_keeps_memory_on_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut settings = Settings::default();
+        assert_eq!(
+            persist_model_display_name(
+                directory.path(),
+                &mut settings,
+                "qoder",
+                "raw-model",
+                "  hungerG  ",
+            ).unwrap(),
+            Some("hungerG".into()),
+        );
+        let restarted: Settings = serde_json::from_slice(
+            &std::fs::read(settings_path(directory.path())).unwrap(),
+        ).unwrap();
+        assert_eq!(
+            model_names::get_display_name(&restarted.model_display_names, "qoder", "raw-model"),
+            Some("hungerG"),
+        );
+        assert_eq!(
+            persist_model_display_name(
+                directory.path(),
+                &mut settings,
+                "qoder",
+                "raw-model",
+                " \n ",
+            ).unwrap(),
+            None,
+        );
+        assert!(settings.model_display_names.is_empty());
+        persist_model_display_name(
+            directory.path(),
+            &mut settings,
+            "qoder",
+            "raw-model",
+            "saved-name",
+        ).unwrap();
+        std::fs::remove_file(settings_path(directory.path())).unwrap();
+        std::fs::create_dir(settings_path(directory.path())).unwrap();
+        assert!(persist_model_display_name(
+            directory.path(),
+            &mut settings,
+            "qoder",
+            "raw-model",
+            "changed-name",
+        ).is_err());
+        assert_eq!(
+            model_names::get_display_name(&settings.model_display_names, "qoder", "raw-model"),
+            Some("saved-name"),
+        );
     }
 
     #[test]

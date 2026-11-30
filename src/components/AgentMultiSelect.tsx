@@ -41,15 +41,15 @@ export function AgentMultiSelect({
         return (
           <span
             key={k}
-            className="inline-flex items-center gap-1 rounded-full bg-primary/10 py-0.5 pl-2 pr-1 text-xs font-medium text-primary"
+            className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-full bg-primary/10 py-0.5 pl-2 pr-1 text-xs font-medium text-primary"
           >
-            {brand && <BrandIcon brand={brand} className="h-3 w-3" />}
-            {agentLabel(k)}
+            {brand && <BrandIcon brand={brand} className="h-3 w-3 shrink-0" />}
+            <span className="min-w-0 truncate" title={agentLabel(k)}>{agentLabel(k)}</span>
             <button
               type="button"
               onClick={() => toggle(k)}
               title={t("settings.sub.remove")}
-              className="rounded-full p-0.5 opacity-60 transition-opacity hover:bg-primary/20 hover:opacity-100"
+              className="shrink-0 rounded-full p-0.5 opacity-60 transition-opacity hover:bg-primary/20 hover:opacity-100"
             >
               <X className="h-3 w-3" />
             </button>

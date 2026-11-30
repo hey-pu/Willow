@@ -45,9 +45,13 @@ pub fn data_dirs() -> Vec<PathBuf> {
 }
 
 pub fn collect_files() -> Vec<PathBuf> {
+    collect_files_in(&data_dirs())
+}
+
+pub fn collect_files_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for sessions in data_dirs() {
-        util::walk_files(&sessions, &|p| is_wire_file(&sessions, p), &mut files);
+    for sessions in dirs {
+        util::walk_files(sessions, &|p| is_wire_file(sessions, p), &mut files);
     }
     files.sort();
     files.dedup();
@@ -95,6 +99,7 @@ struct Tokens {
     output: u64,
     cache_read: u64,
     cache_creation: u64,
+    cache_usage_known: bool,
 }
 
 impl Tokens {
@@ -114,6 +119,7 @@ fn usage_record(value: &Value, fallback_ts: i64) -> Option<(i64, String, Tokens)
         output: util::get_u64(usage, "output"),
         cache_read: util::get_u64(usage, "inputCacheRead"),
         cache_creation: util::get_u64(usage, "inputCacheCreation"),
+        cache_usage_known: ["inputOther", "inputCacheRead", "inputCacheCreation"].iter().all(|key| usage.get(*key).and_then(Value::as_u64).is_some()),
     };
     if tokens.is_zero() {
         return None;
@@ -141,6 +147,7 @@ fn status_update(value: &Value, fallback_ts: i64) -> Option<(i64, String, Tokens
         output: util::get_u64(usage, "output"),
         cache_read: util::get_u64(usage, "input_cache_read"),
         cache_creation: util::get_u64(usage, "input_cache_creation"),
+        cache_usage_known: ["input_other", "input_cache_read", "input_cache_creation"].iter().all(|key| usage.get(*key).and_then(Value::as_u64).is_some()),
     };
     if tokens.is_zero() {
         return None;
@@ -169,6 +176,8 @@ fn record(session_id: &str, ts: i64, model: &str, t: &Tokens, dedup_key: String)
         cache_creation_5m: t.cache_creation,
         cache_creation_1h: 0,
         cache_read_tokens: t.cache_read,
+        cache_usage_known: t.cache_usage_known,
+        cache_write_tier_known: false,
         cost_usd: None,
         dedup_key: Some(dedup_key),
     }

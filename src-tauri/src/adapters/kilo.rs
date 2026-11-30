@@ -24,8 +24,11 @@ pub fn data_dirs() -> Vec<PathBuf> {
 }
 
 pub fn collect_files() -> Vec<PathBuf> {
-    data_dirs()
-        .into_iter()
+    collect_files_in(&data_dirs())
+}
+
+pub fn collect_files_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    dirs.iter()
         .map(|d| d.join("kilo.db"))
         .filter(|p| p.is_file())
         .collect()
@@ -110,6 +113,9 @@ fn record_from_value(value: &Value, row_session: Option<&str>) -> Option<UsageRe
         cache_creation_5m: cache_write,
         cache_creation_1h: 0,
         cache_read_tokens: cache_read,
+        cache_usage_known: tokens.get("input").and_then(Value::as_u64).is_some()
+            && tokens.get("cache").is_some_and(|c| ["read", "write"].iter().all(|key| c.get(*key).and_then(Value::as_u64).is_some())),
+        cache_write_tier_known: false,
         cost_usd: cost,
         dedup_key: Some(dedup_key),
     })

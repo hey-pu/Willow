@@ -37,6 +37,10 @@ pub fn collect_files() -> Vec<PathBuf> {
     db_paths()
 }
 
+pub fn collect_files_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    dirs.iter().map(|dir| dir.join("state.db")).filter(|path| path.is_file()).collect()
+}
+
 pub fn parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
     let conn = util::open_readonly_db(path)?;
     let mut stmt = conn.prepare(
@@ -110,6 +114,8 @@ pub fn parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
             cache_creation_5m: cache_write,
             cache_creation_1h: 0,
             cache_read_tokens: cache_read,
+            cache_usage_known: false,
+            cache_write_tier_known: false,
             cost_usd: cost,
             dedup_key: Some(format!("hermes:{id}")),
         });

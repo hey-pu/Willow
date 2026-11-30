@@ -21,8 +21,12 @@ pub fn data_dirs() -> Vec<PathBuf> {
 }
 
 pub fn collect_files() -> Vec<PathBuf> {
+    collect_files_in(&data_dirs())
+}
+
+pub fn collect_files_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut files=Vec::new();
-    for path in data_dirs() { util::collect_with_ext(&path,&["jsonl"],&mut files); }
+    for path in dirs { util::collect_with_ext(path,&["jsonl"],&mut files); }
     files.sort(); files.dedup(); files
 }
 
@@ -61,7 +65,7 @@ pub fn parse_file(path:&Path)->ParseResult<Vec<UsageRecord>>{
             request_count: 1,
             agent:AGENT.to_string(),project,session_id:session.to_string(),timestamp_ms:ts,model:model.to_string(),
             input_tokens:input.saturating_sub(cached),output_tokens:output,cache_creation_5m:cache_write,
-            cache_creation_1h:0,cache_read_tokens:cached,cost_usd:None,dedup_key:Some(format!("workbuddy:{session}:{id}")),
+            cache_creation_1h:0,cache_read_tokens:cached,cache_usage_known: ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].iter().all(|key| usage.get(*key).and_then(Value::as_u64).is_some()),cache_write_tier_known:false,cost_usd:None,dedup_key:Some(format!("workbuddy:{session}:{id}")),
         });
     }
     Ok(records)

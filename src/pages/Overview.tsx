@@ -1,3 +1,6 @@
+import { LiveTokenRate } from "@/components/LiveTokenRate";
+import { usePrimaryMetric } from "@/lib/primaryMetric";
+import { primaryMetricValue } from "@/lib/primaryMetricValue";
 import { useTokenFormatter } from "@/lib/tokenUnits";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -26,6 +29,7 @@ import {
 import { startOfMonth } from "@/lib/dates";
 import { useI18n } from "@/lib/i18n";
 import { modelDistribution } from "@/lib/modelDistribution";
+import { useModelDisplayNameRevision } from "@/lib/useModelDisplayNames";
 import { useSubscriptions } from "@/lib/subscriptions";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -47,17 +51,23 @@ export function OverviewPage({
   params,
   refreshKey,
   hourly,
+  onProjects,
 }: {
   params: QueryParams;
   refreshKey: number;
   hourly: boolean;
+  onProjects: (project: string | null) => void;
 }) {
   const { t } = useI18n();
   const formatTokens = useTokenFormatter();
+  const { metric, ready: metricReady } = usePrimaryMetric();
+  const [displayNameRevision] = useModelDisplayNameRevision();
+  const tokenFirst = metric === "tokens";
+  const formatMetric = tokenFirst ? (value: number) => `${formatTokens(value)} ${t("unit.tok")}` : formatCost;
   const { subscriptions } = useSubscriptions();
   const hasSubs = subscriptions.length > 0;
   const [loaded, setLoaded] = useState<OverviewLoad | null>(null);
-  const [error, setError] = useState(false);
+  const [errorKey, setErrorKey] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [monthByAgent, setMonthByAgent] = useState<AgentBreakdown[] | null>(
     null,
@@ -86,16 +96,17 @@ export function OverviewPage({
 
   // Results are tagged with the query they answer: after a range switch
   // the previous range's numbers are never shown under the new button.
-  const queryKey = `${hourly}|${params.sinceMs}|${params.untilMs}|${params.costMode}`;
+  const queryKey = `${hourly}|${params.sinceMs}|${params.untilMs}|${params.costMode}|${metric}|${displayNameRevision}`;
 
   useEffect(() => {
+    if (!metricReady) return;
     let cancelled = false;
-    setError(false);
+    setErrorKey(null);
     Promise.all([
       api.getOverview(params),
       hourly ? api.getHourly(params) : api.getDaily(params),
       api.getModels(params),
-      api.getProjects({ ...params, limit: 6 }),
+      api.getProjects({ ...params, limit: 6, sortBy: metric }),
     ])
       .then(([overview, daily, models, projects]) => {
         if (cancelled) return;
@@ -103,12 +114,12 @@ export function OverviewPage({
       })
       .catch((e) => {
         console.error("overview query failed:", e);
-        if (!cancelled) setError(true);
+        if (!cancelled) setErrorKey(queryKey);
       });
     return () => {
       cancelled = true;
     };
-  }, [queryKey, refreshKey, attempt]);
+  }, [queryKey, metricReady, refreshKey, attempt]);
 
   const current = loaded?.key === queryKey ? loaded : null;
 
@@ -116,24 +127,24 @@ export function OverviewPage({
   // by a fresh array on every unrelated re-render.
   const other = t("chart.other");
   const modelPie = useMemo(
-    () => modelDistribution(current?.models ?? [], "cost", other, 6),
-    [current, other],
+    () => modelDistribution(current?.models.flatMap((model) => model.sources) ?? [], metric, other, 6),
+    [current, other, metric],
   );
   const agentPie = useMemo(
     () =>
-      (current?.overview.byAgent ?? []).map((a) => ({
-        key: a.agent,
-        name: agentLabel(a.agent),
-        value: a.cost,
-        color: agentColor(a.agent),
-      })),
-    [current],
+      (current?.overview.byAgent ?? []).map((agent) => ({
+        key: agent.agent,
+        name: agentLabel(agent.agent),
+        value: primaryMetricValue(agent, metric),
+        color: agentColor(agent.agent),
+      })).filter((agent) => agent.value > 0),
+    [current, metric],
   );
 
-  if (error) {
+  if (errorKey === queryKey) {
     return <LoadError onRetry={() => setAttempt((a) => a + 1)} />;
   }
-  if (!current) {
+  if (!current || !metricReady) {
     return (
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         {Array.from({ length: 8 }).map((_, i) => (
@@ -148,29 +159,33 @@ export function OverviewPage({
 
   return (
     <div className="space-y-4">
-      <RoiCard
+      <LiveTokenRate />
+      {!tokenFirst && (<RoiCard
         monthByAgent={monthByAgent}
         failed={roiError}
         onRetry={() => setRoiAttempt((a) => a + 1)}
       />
+      )}
 
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         <StatCard
-          title={t("overview.totalCost")}
-          value={formatCost(tot.cost)}
-          sub={t("overview.activeDays", { n: tot.activeDays })}
-          icon={DollarSign}
-          tone="cost"
+          title={t(tokenFirst ? "overview.totalTokens" : "overview.totalCost")}
+          value={tokenFirst ? formatTokens(tot.totalTokens) : formatCost(tot.cost)}
+          exactValue={tokenFirst ? formatNumber(tot.totalTokens) : undefined}
+          sub={tokenFirst ? `${t("overview.totalCost")}: ${formatCost(tot.cost)}` : `${t("overview.totalTokens")}: ${formatTokens(tot.totalTokens)} ${t("unit.tok")}`}
+          icon={tokenFirst ? Coins : DollarSign}
+          tone={tokenFirst ? undefined : "cost"}
         />
         <StatCard
-          title={t("overview.totalTokens")}
-          value={formatTokens(tot.totalTokens)}
-          exactValue={formatNumber(tot.totalTokens)}
-          sub={t("overview.inOut", {
+          title={t(tokenFirst ? "overview.totalCost" : "overview.totalTokens")}
+          value={tokenFirst ? formatCost(tot.cost) : formatTokens(tot.totalTokens)}
+          exactValue={tokenFirst ? undefined : formatNumber(tot.totalTokens)}
+          sub={tokenFirst ? t("overview.activeDays", { n: tot.activeDays }) : t("overview.inOut", {
             in: formatTokens(tot.inputTokens),
             out: formatTokens(tot.outputTokens),
           })}
-          icon={Coins}
+          icon={tokenFirst ? DollarSign : Coins}
+          tone={tokenFirst ? "cost" : undefined}
         />
         <StatCard
           title={t("overview.requests")}
@@ -188,14 +203,22 @@ export function OverviewPage({
         />
       </div>
 
+      {tokenFirst && (<RoiCard
+        monthByAgent={monthByAgent}
+        failed={roiError}
+        onRetry={() => setRoiAttempt((a) => a + 1)}
+      />
+      )}
+
       <Card>
         <CardHeader>
-          <CardTitle>{t("overview.costTrend")}</CardTitle>
+          <CardTitle>{t(tokenFirst ? "overview.tokenTrend" : "overview.costTrend")}</CardTitle>
         </CardHeader>
         <CardContent>
           {daily.length > 0 ? (
             <CostTrendChart
               rows={daily}
+              metric={metric}
               granularity={hourly ? "hour" : "day"}
             />
           ) : (
@@ -207,12 +230,12 @@ export function OverviewPage({
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
           <CardHeader className="flex-row items-center justify-between space-y-0">
-            <CardTitle>{t("overview.costByModel")}</CardTitle>
+            <CardTitle>{t(tokenFirst ? "overview.tokensByModel" : "overview.costByModel")}</CardTitle>
             <Bot className="h-4 w-4 text-muted-foreground" />
           </CardHeader>
           <CardContent>
             {modelPie.length > 0 ? (
-              <DistributionPie data={modelPie} valueFormatter={formatCost} />
+              <DistributionPie data={modelPie} valueFormatter={formatMetric} />
             ) : (
               <EmptyHint />
             )}
@@ -220,12 +243,12 @@ export function OverviewPage({
         </Card>
         <Card>
           <CardHeader className="flex-row items-center justify-between space-y-0">
-            <CardTitle>{t("overview.costByAgent")}</CardTitle>
+            <CardTitle>{t(tokenFirst ? "overview.tokensByAgent" : "overview.costByAgent")}</CardTitle>
             <Bot className="h-4 w-4 text-muted-foreground" />
           </CardHeader>
           <CardContent>
             {agentPie.length > 0 ? (
-              <DistributionPie data={agentPie} valueFormatter={formatCost} />
+              <DistributionPie data={agentPie} valueFormatter={formatMetric} />
             ) : (
               <EmptyHint />
             )}
@@ -236,28 +259,35 @@ export function OverviewPage({
       <Card>
         <CardHeader className="flex-row items-center justify-between space-y-0">
           <CardTitle>{t("overview.topProjects")}</CardTitle>
-          <FolderGit2 className="h-4 w-4 text-muted-foreground" />
+          <button type="button" onClick={() => onProjects(null)} className="flex items-center gap-1 text-xs text-primary hover:underline">
+            {t("projects.viewAll")} <FolderGit2 className="h-4 w-4" />
+          </button>
         </CardHeader>
         <CardContent className="space-y-3">
           {projects.length === 0 && <EmptyHint />}
-          {projects.map((p) => {
-            const max = projects[0]?.cost || 1;
+          {projects.map((project) => {
+            const maximum = primaryMetricValue(projects[0], metric);
+            const value = primaryMetricValue(project, metric);
             return (
-              <div key={p.project} className="space-y-1">
-                <div className="flex items-center justify-between text-sm">
-                  <span className="truncate font-medium">{p.project}</span>
+              <div key={project.project} className="space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-y-1 text-sm">
+                  <button type="button" title={project.project || t("projects.unassigned")} onClick={() => onProjects(project.project)} className="min-w-0 max-w-full flex-1 truncate text-left font-medium hover:text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring">
+                    {project.project || t("projects.unassigned")}
+                  </button>
                   <span className="ml-3 shrink-0 tabular-nums text-muted-foreground">
-                    {t("overview.projectStats", {
-                      cost: formatCost(p.cost),
-                      tokens: formatTokens(p.totalTokens),
-                      sessions: p.sessions,
-                    })}
+                    {tokenFirst
+                      ? `${formatTokens(project.totalTokens)} ${t("unit.tok")} · ${formatCost(project.cost)} · ${t("overview.projectSessions", { n: project.sessions })}`
+                      : t("overview.projectStats", {
+                        cost: formatCost(project.cost),
+                        tokens: formatTokens(project.totalTokens),
+                        sessions: project.sessions,
+                      })}
                   </span>
                 </div>
                 <div className="h-1.5 overflow-hidden rounded-full bg-muted">
                   <div
                     className="h-full rounded-full bg-primary"
-                    style={{ width: `${Math.max(2, (p.cost / max) * 100)}%` }}
+                    style={{ width: `${maximum > 0 ? (value / maximum) * 100 : 0}%` }}
                   />
                 </div>
               </div>

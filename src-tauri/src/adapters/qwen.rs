@@ -23,9 +23,13 @@ pub fn data_dirs() -> Vec<PathBuf> {
 }
 
 pub fn collect_files() -> Vec<PathBuf> {
+    collect_files_in(&data_dirs())
+}
+
+pub fn collect_files_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for root in data_dirs() {
-        util::collect_with_ext(&root, &["jsonl"], &mut files);
+    for root in dirs {
+        util::collect_with_ext(root, &["jsonl"], &mut files);
     }
     // Keep only projects/{project}/chats/{file}.jsonl shaped paths.
     files.retain(|f| {
@@ -65,7 +69,7 @@ fn project_from_path(path: &Path) -> Option<String> {
 ///   total not already covered by prompt + candidates.
 ///
 /// Deviation from ccusage, which bills prompt + cached + thoughts as-is.
-fn split_usage(usage: &Value) -> Option<(u64, u64, u64)> {
+fn split_usage(usage: &Value) -> Option<(u64, u64, u64, bool)> {
     let prompt = util::get_u64(usage, "promptTokenCount");
     let candidates = util::get_u64(usage, "candidatesTokenCount");
     let thoughts = util::get_u64(usage, "thoughtsTokenCount");
@@ -81,7 +85,9 @@ fn split_usage(usage: &Value) -> Option<(u64, u64, u64)> {
         // breakdown when the provider reports only `total_tokens`.
         output = total.saturating_sub(cached);
     }
-    (input > 0 || output > 0 || cached > 0).then_some((input, output, cached))
+    let known = usage.get("promptTokenCount").and_then(Value::as_u64).is_some()
+        && usage.get("cachedContentTokenCount").and_then(Value::as_u64).is_some();
+    (input > 0 || output > 0 || cached > 0).then_some((input, output, cached, known))
 }
 
 pub fn parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
@@ -104,7 +110,7 @@ pub fn parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
         let Some(usage) = value.get("usageMetadata") else {
             continue;
         };
-        let Some((input, output, cache_read)) = split_usage(usage) else {
+        let Some((input, output, cache_read, cache_usage_known)) = split_usage(usage) else {
             continue;
         };
         let ts = value
@@ -131,6 +137,8 @@ pub fn parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
             cache_creation_5m: 0,
             cache_creation_1h: 0,
             cache_read_tokens: cache_read,
+            cache_usage_known,
+            cache_write_tier_known: false,
             cost_usd: None,
             dedup_key: Some(dedup_key),
         });
@@ -154,7 +162,7 @@ mod tests {
             "cachedContentTokenCount": 400,
             "totalTokenCount": 1300
         });
-        assert_eq!(split_usage(&usage), Some((600, 300, 400)));
+        assert_eq!(split_usage(&usage).map(|(a,b,c,_)| (a,b,c)), Some((600, 300, 400)));
     }
 
     #[test]
@@ -167,7 +175,7 @@ mod tests {
             "cachedContentTokenCount": 400,
             "totalTokenCount": 1420
         });
-        assert_eq!(split_usage(&usage), Some((600, 420, 400)));
+        assert_eq!(split_usage(&usage).map(|(a,b,c,_)| (a,b,c)), Some((600, 420, 400)));
     }
 
     #[test]
@@ -179,18 +187,18 @@ mod tests {
             "cachedContentTokenCount": 800,
             "totalTokenCount": 990
         });
-        assert_eq!(split_usage(&usage), Some((150, 40, 800)));
+        assert_eq!(split_usage(&usage).map(|(a,b,c,_)| (a,b,c)), Some((150, 40, 800)));
     }
 
     #[test]
     fn cached_larger_than_prompt_never_underflows() {
         let usage = json!({"promptTokenCount": 10, "cachedContentTokenCount": 25, "candidatesTokenCount": 1});
-        assert_eq!(split_usage(&usage), Some((0, 1, 25)));
+        assert_eq!(split_usage(&usage).map(|(a,b,c,_)| (a,b,c)), Some((0, 1, 25)));
     }
 
     #[test]
     fn total_only_and_empty_blocks() {
-        assert_eq!(split_usage(&json!({"totalTokenCount": 77})), Some((0, 77, 0)));
+        assert_eq!(split_usage(&json!({"totalTokenCount": 77})).map(|(a,b,c,_)| (a,b,c)), Some((0, 77, 0)));
         assert_eq!(split_usage(&json!({})), None);
     }
 }

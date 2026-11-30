@@ -25,9 +25,13 @@ pub fn data_dirs() -> Vec<PathBuf> {
 }
 
 pub fn collect_files() -> Vec<PathBuf> {
+    collect_files_in(&data_dirs())
+}
+
+pub fn collect_files_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for dir in data_dirs() {
-        util::collect_with_ext(&dir, &["json"], &mut files);
+    for dir in dirs {
+        util::collect_with_ext(dir, &["json"], &mut files);
     }
     files.sort();
     files
@@ -115,6 +119,8 @@ fn parse_ledger(value: &Value, events: &[Value], thread_id: &str) -> Vec<UsageRe
             output,
             cache_creation,
             cache_read,
+            event.get("toMessageId").and_then(Value::as_i64)
+                .is_some_and(|id| cache_map.contains_key(&id)),
         ));
     }
     records
@@ -160,6 +166,8 @@ fn parse_messages(value: &Value, thread_id: &str) -> Vec<UsageRecord> {
             output,
             cache_creation,
             cache_read,
+            ["cacheCreationInputTokens", "cacheReadInputTokens"]
+                .iter().all(|key| usage.get(*key).and_then(Value::as_u64).is_some()),
         ));
     }
     records
@@ -184,6 +192,7 @@ fn record(
     output: u64,
     cache_creation: u64,
     cache_read: u64,
+    cache_usage_known: bool,
 ) -> UsageRecord {
     // Every row needs a stable key now that keyless rows are no longer
     // collapsed: the thread id comes from the file content, plus the
@@ -205,6 +214,8 @@ fn record(
         cache_creation_5m: cache_creation,
         cache_creation_1h: 0,
         cache_read_tokens: cache_read,
+        cache_usage_known,
+        cache_write_tier_known: false,
         cost_usd: None,
         dedup_key: Some(dedup_key),
     }

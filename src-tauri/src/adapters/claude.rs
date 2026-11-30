@@ -32,13 +32,13 @@ struct RawMessage {
 #[derive(Debug, Deserialize, Default)]
 struct RawUsage {
     #[serde(default)]
-    input_tokens: u64,
+    input_tokens: Option<u64>,
     #[serde(default)]
     output_tokens: u64,
     #[serde(default)]
-    cache_creation_input_tokens: u64,
+    cache_creation_input_tokens: Option<u64>,
     #[serde(default)]
-    cache_read_input_tokens: u64,
+    cache_read_input_tokens: Option<u64>,
     cache_creation: Option<RawCacheCreation>,
     /// "standard" | "fast" — fast/priority tier is billed at a multiplier.
     speed: Option<String>,
@@ -47,9 +47,9 @@ struct RawUsage {
 #[derive(Debug, Deserialize, Default)]
 struct RawCacheCreation {
     #[serde(default)]
-    ephemeral_5m_input_tokens: u64,
+    ephemeral_5m_input_tokens: Option<u64>,
     #[serde(default)]
-    ephemeral_1h_input_tokens: u64,
+    ephemeral_1h_input_tokens: Option<u64>,
 }
 
 /// Discover Claude Code data directories, in ccusage priority order:
@@ -91,9 +91,13 @@ pub fn data_dirs() -> Vec<PathBuf> {
 
 /// Recursively collect all .jsonl files under the projects dirs.
 pub fn collect_files() -> Vec<PathBuf> {
+    collect_files_in(&data_dirs())
+}
+
+pub fn collect_files_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for dir in data_dirs() {
-        collect_jsonl(&dir, &mut files);
+    for dir in dirs {
+        collect_jsonl(dir, &mut files);
     }
     files
 }
@@ -182,19 +186,21 @@ fn parse_line(
     if usage.speed.as_deref() == Some("fast") {
         model.push_str("-fast");
     }
-    if usage.input_tokens == 0
+    if usage.input_tokens.unwrap_or_default() == 0
         && usage.output_tokens == 0
-        && usage.cache_creation_input_tokens == 0
-        && usage.cache_read_input_tokens == 0
+        && usage.cache_creation_input_tokens.unwrap_or_default() == 0
+        && usage.cache_read_input_tokens.unwrap_or_default() == 0
     {
         return None;
     }
     let ts = raw.timestamp.as_deref().and_then(parse_timestamp_ms)?;
     // cache_creation breakdown (5m/1h) supersedes the legacy total field.
     let (cache_5m, cache_1h) = match &usage.cache_creation {
-        Some(b) => (b.ephemeral_5m_input_tokens, b.ephemeral_1h_input_tokens),
-        None => (usage.cache_creation_input_tokens, 0),
+        Some(b) => (b.ephemeral_5m_input_tokens.unwrap_or_default(), b.ephemeral_1h_input_tokens.unwrap_or_default()),
+        None => (usage.cache_creation_input_tokens.unwrap_or_default(), 0),
     };
+    let cache_5m = super::util::clamp_tokens(cache_5m);
+    let cache_1h = super::util::clamp_tokens(cache_1h);
     // Dedup key = messageId:requestId, ccusage's uniqueness hash.
     let dedup_key = message
         .id
@@ -208,11 +214,20 @@ fn parse_line(
         session_id: raw.session_id.unwrap_or_else(|| file_session.to_string()),
         timestamp_ms: ts,
         model,
-        input_tokens: usage.input_tokens,
-        output_tokens: usage.output_tokens,
+        input_tokens: super::util::clamp_tokens(usage.input_tokens.unwrap_or_default()),
+        output_tokens: super::util::clamp_tokens(usage.output_tokens),
         cache_creation_5m: cache_5m,
         cache_creation_1h: cache_1h,
-        cache_read_tokens: usage.cache_read_input_tokens,
+        cache_read_tokens: super::util::clamp_tokens(usage.cache_read_input_tokens.unwrap_or_default()),
+        cache_usage_known: usage.input_tokens.is_some()
+            && usage.cache_read_input_tokens.is_some()
+            && match &usage.cache_creation {
+                Some(b) => b.ephemeral_5m_input_tokens.is_some() && b.ephemeral_1h_input_tokens.is_some(),
+                None => usage.cache_creation_input_tokens.is_some(),
+            },
+        cache_write_tier_known: usage.cache_creation.as_ref().is_some_and(|breakdown|
+            breakdown.ephemeral_5m_input_tokens.is_some() && breakdown.ephemeral_1h_input_tokens.is_some()
+        ) || cache_5m == 0,
         cost_usd: raw.cost_usd,
         dedup_key,
     })
@@ -320,5 +335,30 @@ mod tests {
         assert_eq!(rec.session_id, "s1");
         assert_eq!(rec.model, "claude-opus-5-5");
         assert_eq!(rec.dedup_key.as_deref(), Some("m1:r1"));
+    }
+
+    #[test]
+    fn oversized_token_counts_are_clamped_without_overflow() {
+        let mut state = ParseState::default();
+        let line = r#"{"sessionId":"s","timestamp":"2026-09-20T10:00:00Z","requestId":"r","message":{"id":"m","model":"claude-opus-5-5","usage":{"input_tokens":18446744073709551615,"output_tokens":18446744073709551615,"cache_read_input_tokens":18446744073709551615,"cache_creation_input_tokens":0}}}"#;
+        let record = parse_line(line, &mut state, "session", "project").unwrap();
+        assert_eq!(record.input_tokens, super::super::util::MAX_TOKENS);
+        assert_eq!(record.total_tokens(), super::super::util::MAX_TOKENS * 3);
+    }
+
+    #[test]
+    fn cache_metadata_distinguishes_missing_counts_and_write_tiers() {
+        let build = |usage: &str| format!(
+            r#"{{"sessionId":"s","timestamp":"2026-09-20T10:00:00Z","requestId":"r","message":{{"id":"m","model":"claude-opus-5-5","usage":{usage}}}}}"#
+        );
+        let mut state = ParseState::default();
+        let split = parse_line(&build(r#"{"input_tokens":50,"output_tokens":1,"cache_read_input_tokens":20,"cache_creation":{"ephemeral_5m_input_tokens":30,"ephemeral_1h_input_tokens":0}}"#), &mut state, "s", "p").unwrap();
+        assert!(split.cache_usage_known);
+        assert!(split.cache_write_tier_known);
+        let legacy = parse_line(&build(r#"{"input_tokens":50,"output_tokens":1,"cache_read_input_tokens":20,"cache_creation_input_tokens":30}"#), &mut state, "s", "p").unwrap();
+        assert!(legacy.cache_usage_known);
+        assert!(!legacy.cache_write_tier_known);
+        let missing_input = parse_line(&build(r#"{"output_tokens":1,"cache_read_input_tokens":20,"cache_creation_input_tokens":0}"#), &mut state, "s", "p").unwrap();
+        assert!(!missing_input.cache_usage_known);
     }
 }

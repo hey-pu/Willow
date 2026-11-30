@@ -90,7 +90,9 @@ export function modelDisplayNames(models: string[]): Map<string, string> {
 
 export const AGENT_LABELS: Record<string, string> = {
   "claude-code": "Claude Code",
+  "deepseek-harness": "DeepSeek Harness",
   codex: "Codex CLI",
+  qoder: "Qoder",
   kimi: "Kimi CLI",
   gemini: "Gemini CLI",
   opencode: "OpenCode",

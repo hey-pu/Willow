@@ -1,3 +1,5 @@
+import { LiveTokenRate } from "@/components/LiveTokenRate";
+import { usePrimaryMetric } from "@/lib/primaryMetric";
 import { useTokenFormatter } from "@/lib/tokenUnits";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { emit } from "@tauri-apps/api/event";
@@ -23,6 +25,8 @@ import { Logo } from "@/components/Logo";
 export function QuickPanel() {
   const { t } = useI18n();
   const formatTokens = useTokenFormatter();
+  const { metric } = usePrimaryMetric();
+  const tokenFirst = metric === "tokens";
   // Reloads when shown, on live usage updates and on a slow poll so the
   // burn rate stays current. The panel is hidden ~99% of the time
   // (hide-on-blur, webview stays alive), so polls and watcher events are
@@ -84,9 +88,9 @@ export function QuickPanel() {
   const block = stats?.activeBlock ?? null;
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden rounded-2xl border border-border bg-background p-4 text-foreground">
+    <div className="quick-panel-surface flex h-screen flex-col overflow-hidden rounded-2xl border border-border bg-background p-4 text-foreground">
       {/* Header */}
-      <div className="mb-3 flex items-center justify-between">
+      <div className="mb-3 flex shrink-0 items-center justify-between">
         <div className="flex items-center gap-2">
           <Logo size={24} />
           <span className="text-sm font-semibold">Willow</span>
@@ -108,6 +112,7 @@ export function QuickPanel() {
         </button>
       </div>
 
+      <div className="min-h-0 flex-1 overflow-y-auto">
       {/* Load failure: keep the last good numbers, say they may be stale. */}
       {error && (
         <div
@@ -134,18 +139,23 @@ export function QuickPanel() {
         onClick={() => openPage("overview")}
         className="w-full rounded-xl bg-card p-4 text-left transition-colors hover:bg-accent/60"
       >
-        <div className="text-xs text-muted-foreground">{t("quick.todayCost")}</div>
-        <div className="mt-1 text-3xl font-bold tabular-nums text-cost">
-          {stats ? formatCost(stats.todayCost) : "—"}
+        <div className="text-xs text-muted-foreground">{t(tokenFirst ? "quick.todayTokens" : "quick.todayCost")}</div>
+        <div title={stats && tokenFirst ? formatNumber(stats.todayTokens) : undefined} className={cn("mt-1 text-3xl font-bold tabular-nums", tokenFirst ? "text-primary" : "text-cost")}>
+          {stats ? tokenFirst ? formatTokens(stats.todayTokens) : formatCost(stats.todayCost) : "—"}
+        </div>
+        <div className="mt-1 text-xs tabular-nums text-muted-foreground">
+          {t(tokenFirst ? "quick.todayCost" : "quick.todayTokens")}: {stats ? tokenFirst ? formatCost(stats.todayCost) : `${formatTokens(stats.todayTokens)} ${t("unit.tok")}` : "—"}
         </div>
       </button>
+
+      <LiveTokenRate compact />
 
       {/* Stats grid */}
       <div className="mt-3 grid grid-cols-3 gap-2">
         <MiniStat
-          label={t("quick.todayTokens")}
-          value={stats ? formatTokens(stats.todayTokens) : "—"}
-          exactValue={stats ? formatNumber(stats.todayTokens) : undefined}
+          label={t(tokenFirst ? "quick.todayCost" : "quick.todayTokens")}
+          value={stats ? tokenFirst ? formatCost(stats.todayCost) : formatTokens(stats.todayTokens) : "—"}
+          exactValue={stats && !tokenFirst ? formatNumber(stats.todayTokens) : undefined}
           onClick={() => openPage("models")}
         />
         <MiniStat
@@ -154,8 +164,9 @@ export function QuickPanel() {
           onClick={() => openPage("sessions")}
         />
         <MiniStat
-          label={t("quick.monthCost")}
-          value={stats?.monthCost != null ? formatCost(stats.monthCost) : "—"}
+          label={t(tokenFirst ? "quick.monthTokens" : "quick.monthCost")}
+          value={tokenFirst ? stats?.monthTokens != null ? formatTokens(stats.monthTokens) : "—" : stats?.monthCost != null ? formatCost(stats.monthCost) : "—"}
+          exactValue={tokenFirst && stats?.monthTokens != null ? formatNumber(stats.monthTokens) : undefined}
           onClick={() => openPage("trends")}
         />
       </div>
@@ -165,7 +176,7 @@ export function QuickPanel() {
       <button
         type="button"
         onClick={() => openPage("blocks")}
-        className="mt-3 w-full flex-1 rounded-xl bg-card p-4 text-left transition-colors hover:bg-accent/60"
+        className="mt-3 w-full rounded-xl bg-card p-4 text-left transition-colors hover:bg-accent/60"
       >
         <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
           <Flame
@@ -180,10 +191,10 @@ export function QuickPanel() {
           <div className="mt-2 space-y-2">
             <div className="flex items-baseline justify-between">
               <span className="text-xl font-semibold tabular-nums">
-                {formatCost(block.cost)}
+                {tokenFirst ? `${formatTokens(block.totalTokens)} ${t("unit.tok")}` : formatCost(block.cost)}
               </span>
               <span className="text-xs text-muted-foreground">
-                {formatTokens(block.totalTokens)} {t("unit.tok")}
+                {tokenFirst ? formatCost(block.cost) : `${formatTokens(block.totalTokens)} ${t("unit.tok")}`}
               </span>
             </div>
             <div className="space-y-1 text-xs text-muted-foreground">
@@ -220,6 +231,8 @@ export function QuickPanel() {
         )}
       </button>
 
+      </div>
+
       {/* Footer */}
       <button
         onClick={() =>
@@ -227,7 +240,7 @@ export function QuickPanel() {
             .showMainWindow()
             .catch((e) => console.error("opening the dashboard failed:", e))
         }
-        className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg bg-primary py-2 text-sm font-medium text-primary-foreground transition-opacity hover:opacity-90"
+        className="mt-3 flex w-full shrink-0 items-center justify-center gap-2 rounded-lg bg-primary py-2 text-sm font-medium text-primary-foreground transition-opacity hover:opacity-90"
       >
         <LayoutDashboard className="h-4 w-4" />
         {t("quick.openDashboard")}

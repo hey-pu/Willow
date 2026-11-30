@@ -36,6 +36,30 @@ test("full IDs disambiguate short names and keep colors consistent across metric
   assert.notEqual(tokens[0].color, tokens[1].color);
 });
 
+test("source distributions preserve equal IDs across agents and equal display names across IDs", () => {
+  const rows = [
+    {
+      agent: "qoder", rawModelId: "gpt-5.2-codex", displayName: "hungerG",
+      cost: 3, totalTokens: 40,
+    },
+    {
+      agent: "codex", rawModelId: "gpt-5.2-codex", displayName: null,
+      cost: 5, totalTokens: 30,
+    },
+    {
+      agent: "qoder", rawModelId: "qoder-demo-model", displayName: "hungerG",
+      cost: 2, totalTokens: 20,
+    },
+  ];
+  const slices = modelDistribution(rows, "totalTokens", other);
+  assert.equal(slices.length, 3);
+  assert.equal(new Set(slices.map((slice) => slice.key)).size, 3);
+  assert.equal(new Set(slices.map((slice) => slice.name)).size, 3);
+  assert.equal(totalOf(slices), 90);
+  assert.ok(slices.some((slice) => slice.key.includes("qoder") && slice.name.includes("Qoder")));
+  assert.ok(slices.some((slice) => slice.key.includes("codex") && slice.name.includes("Codex")));
+});
+
 test("empty, all-zero, and exactly eight positive models do not add Other", () => {
   assert.deepEqual(modelDistribution([], "cost", other), []);
   assert.deepEqual(modelDistribution([row("zero", 0, 0)], "totalTokens", other), []);

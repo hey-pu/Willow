@@ -39,10 +39,14 @@ pub fn data_dirs() -> Vec<PathBuf> {
 }
 
 pub fn collect_files() -> Vec<PathBuf> {
+    collect_files_in(&data_dirs())
+}
+
+pub fn collect_files_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for root in data_dirs() {
+    for root in dirs {
         util::walk_files(
-            &root,
+            root,
             &|p| p.file_name().is_some_and(|n| n == "chat-messages.json"),
             &mut files,
         );
@@ -64,6 +68,7 @@ struct Usage {
     cache_read: u64,
     cache_creation: u64,
     total: u64,
+    cache_usage_known: bool,
 }
 
 fn parse_usage_object(v: &Value) -> Usage {
@@ -115,6 +120,14 @@ fn parse_usage_object(v: &Value) -> Usage {
             "cached_tokens_created",
         ]),
         total: pick(&["totalTokens", "total_tokens", "total"]),
+        cache_usage_known: ["inputTokens", "input_tokens", "promptTokens", "prompt_tokens"]
+            .iter().any(|key| v.get(*key).and_then(Value::as_u64).is_some())
+            && (["cacheReadInputTokens", "cache_read_input_tokens",
+                "promptTokensDetails.cachedTokens", "prompt_tokens_details.cached_tokens"]
+                .iter().any(|key| v.pointer(&format!("/{}", key.replace('.', "/"))).and_then(Value::as_u64).is_some())
+                || ["cacheCreationInputTokens", "cache_creation_input_tokens", "cacheCreationTokens",
+                    "cache_creation_tokens", "cachedTokensCreated", "cached_tokens_created"]
+                    .iter().any(|key| v.get(*key).and_then(Value::as_u64).is_some())),
     }
 }
 
@@ -129,6 +142,7 @@ fn merge(base: Usage, fallback: Usage) -> Usage {
             fallback.cache_creation
         },
         total: if base.total > 0 { base.total } else { fallback.total },
+        cache_usage_known: base.cache_usage_known || fallback.cache_usage_known,
     }
 }
 
@@ -250,6 +264,8 @@ pub fn parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
             cache_creation_5m: usage.cache_creation,
             cache_creation_1h: 0,
             cache_read_tokens: usage.cache_read,
+            cache_usage_known: usage.cache_usage_known,
+            cache_write_tier_known: false,
             cost_usd: None,
             dedup_key: Some(dedup_key),
         });

@@ -1,3 +1,4 @@
+import { usePrimaryMetric } from "@/lib/primaryMetric";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -27,6 +28,10 @@ import { agentLabel, formatDateTime, formatNumber } from "@/lib/format";
 import { useI18n, type I18nKey, type Lang } from "@/lib/i18n";
 import { useSubscriptions } from "@/lib/subscriptions";
 import { AgentMultiSelect } from "@/components/AgentMultiSelect";
+import { SourceSettings } from "@/components/SourceSettings";
+import { PricingRules } from "@/components/PricingRules";
+import { BackupSettings } from "@/components/BackupSettings";
+import { BudgetSettings } from "@/components/BudgetSettings";
 import { BrandIcon, agentBrand, subscriptionBrand } from "@/components/BrandIcon";
 import { UpdateSettings } from "@/components/UpdateNotice";
 import { ACCENTS, useTheme, type AccentKey, type ThemeMode } from "@/lib/theme";
@@ -71,8 +76,14 @@ export function SettingsPage({
   const { mode, accent, setMode, setAccent } = useTheme();
   const { unit: tokenUnit, ready: unitReady, setUnit } = useTokenUnits();
   const [unitSaving, setUnitSaving] = useState(false);
-  const { subscriptions, add, update, remove } = useSubscriptions();
+  const { metric: primaryMetric, ready: metricReady, setMetric } = usePrimaryMetric();
+  const [metricSaving, setMetricSaving] = useState(false);
+  const { subscriptions, ready: subscriptionsReady, error: subscriptionsError, retry: retrySubscriptions, add, update, remove } = useSubscriptions();
+  const [subscriptionDrafts, setSubscriptionDrafts] = useState<Record<string, { name: string; monthlyUsd: number; agents: string[]; renewalDay: number }>>({});
   const [sources, setSources] = useState<SourceInfo[]>([]);
+  const [sourceAgent, setSourceAgent] = useState("");
+  const [sourceError, setSourceError] = useState("");
+  const [sourceBusy, setSourceBusy] = useState(false);
   const [qoderCnRecording, setQoderCnRecording] = useState(false);
   const [qoderChanged, setQoderChanged] = useState(false);
   const [trayMode, setTrayMode] = useState<TrayMode>("cost");
@@ -119,10 +130,12 @@ export function SettingsPage({
 
   useEffect(() => {
     let cancelled = false;
-    api
+    const readSources = () => api
       .getSources()
-      .then((s) => !cancelled && setSources(s))
+      .then((s) => { if (!cancelled) setSources(s); })
       .catch((e) => console.error("get_sources failed:", e));
+    readSources();
+    const unlistenSources = onEvent("sources-updated", readSources);
     api.getQoderCnRecording()
       .then((enabled) => !cancelled && setQoderCnRecording(enabled))
       .catch((e) => console.error("get_qoder_cn_recording failed:", e));
@@ -140,6 +153,7 @@ export function SettingsPage({
     );
     return () => {
       cancelled = true;
+      unlistenSources.then((fn) => fn());
       unlistenNotch.then((fn) => fn());
     };
   }, []);
@@ -315,7 +329,7 @@ export function SettingsPage({
   const inactive = sources.filter((s) => !s.detected && !s.hasUsage && s.fileCount === 0);
 
   return (
-    <div className="max-w-3xl space-y-4">
+    <div className="mx-auto w-full max-w-3xl space-y-4">
       {saveError && (
         <div
           role="alert"
@@ -403,6 +417,8 @@ export function SettingsPage({
 
       {IN_TAURI && IS_WINDOWS && <UpdateSettings />}
 
+      <BackupSettings />
+
       <Card>
         <CardHeader className="flex-row items-center gap-2 space-y-0">
           <CreditCard className="h-4 w-4 text-muted-foreground" />
@@ -413,9 +429,15 @@ export function SettingsPage({
             {t("settings.subscriptionsDesc")}
           </p>
 
-          {subscriptions.map((s) => {
+          {subscriptionsError && <div className="flex items-center gap-2 text-sm text-destructive">{t("common.loadFailed")} <Button variant="outline" size="sm" onClick={retrySubscriptions}>{t("common.retry")}</Button></div>}
+          {!subscriptionsReady && !subscriptionsError && <Skeleton className="h-16" />}
+          {subscriptions.filter((s) => !s.endedAt || s.endedAt > Date.now()).map((s) => {
             const brand = subscriptionBrand(s);
             const initial = (s.name.trim()[0] || "·").toUpperCase();
+            const draft = subscriptionDrafts[s.id] ?? s;
+            const edit = (patch: Partial<typeof draft>) => setSubscriptionDrafts((previous) => ({
+              ...previous, [s.id]: { ...draft, ...patch },
+            }));
             return (
               <div
                 key={s.id}
@@ -430,8 +452,8 @@ export function SettingsPage({
                     )}
                   </div>
                   <input
-                    value={s.name}
-                    onChange={(e) => update(s.id, { name: e.target.value })}
+                    value={draft.name}
+                    onChange={(e) => edit({ name: e.target.value })}
                     placeholder={t("settings.sub.namePlaceholder")}
                     list="sub-presets"
                     className="min-w-0 flex-1 rounded-md bg-transparent px-2 py-1 text-sm font-medium outline-none transition-colors placeholder:font-normal placeholder:text-muted-foreground hover:bg-accent/50 focus:bg-accent/50"
@@ -441,9 +463,9 @@ export function SettingsPage({
                     <input
                       type="number"
                       min={0}
-                      value={s.monthlyUsd}
+                      value={draft.monthlyUsd}
                       onChange={(e) =>
-                        update(s.id, {
+                        edit({
                           // Clamp: `min` only guards the spinner arrows,
                           // typed negatives would corrupt the ROI math.
                           monthlyUsd: Math.max(0, Number(e.target.value) || 0),
@@ -478,15 +500,25 @@ export function SettingsPage({
                     {t("settings.sub.agent")}
                   </span>
                   <AgentMultiSelect
-                    value={s.agents}
-                    onChange={(agents) => update(s.id, { agents })}
+                    value={draft.agents}
+                    onChange={(agents) => edit({ agents })}
                   />
+                  <label className="flex items-center gap-1 text-xs text-muted-foreground">
+                    {lang === "zh" ? "续费日" : "Renewal day"}
+                    <input type="number" min={1} max={31} value={draft.renewalDay}
+                      onChange={(event) => edit({ renewalDay: Math.min(31, Math.max(1, Number(event.target.value) || 1)) })}
+                      className="w-12 rounded border bg-transparent px-1 py-1" />
+                  </label>
+                  <Button variant="outline" size="sm" disabled={!subscriptionDrafts[s.id]} onClick={async () => {
+                    const saved = await update(s.id, { name: draft.name, monthlyUsd: draft.monthlyUsd, agents: draft.agents, renewalDay: draft.renewalDay });
+                    if (saved) setSubscriptionDrafts((previous) => { const next = { ...previous }; delete next[s.id]; return next; });
+                  }}>{lang === "zh" ? "保存下个账期" : "Save for next period"}</Button>
                 </div>
               </div>
             );
           })}
 
-          {subscriptions.length === 0 && (
+          {subscriptionsReady && subscriptions.length === 0 && (
             <p className="text-xs text-muted-foreground">
               {t("settings.sub.empty")}
             </p>
@@ -535,6 +567,28 @@ export function SettingsPage({
           <CardTitle>{t("settings.appearance")}</CardTitle>
         </CardHeader>
         <CardContent className="flex flex-wrap gap-x-10 gap-y-4">
+          <div>
+            <div className="mb-2 text-xs text-muted-foreground">{t("settings.primaryMetric")}</div>
+            <div role="group" aria-label={t("settings.primaryMetric")} className="flex gap-2">
+              {(["tokens", "cost"] as const).map((metric) => (
+                <button
+                  key={metric}
+                  type="button"
+                  disabled={!metricReady || metricSaving}
+                  aria-pressed={primaryMetric === metric}
+                  className={cn(pillBtn(primaryMetric === metric), "disabled:opacity-50")}
+                  onClick={async () => {
+                    if (primaryMetric === metric) return;
+                    setMetricSaving(true);
+                    try { await setMetric(metric); }
+                    catch (error) { failSave("set_primary_metric", error); }
+                    finally { setMetricSaving(false); }
+                  }}
+                >{t(metric === "tokens" ? "settings.primaryTokens" : "settings.primaryCost")}</button>
+              ))}
+            </div>
+            <p className="mt-2 max-w-64 text-xs text-muted-foreground">{t("settings.primaryMetricHint")}</p>
+          </div>
           <div>
             <div className="mb-2 text-xs text-muted-foreground">{t("settings.tokenUnit")}</div>
             <div role="group" aria-label={t("settings.tokenUnit")} className="flex gap-2">
@@ -702,6 +756,26 @@ export function SettingsPage({
           <CardTitle>{t("settings.dataSources")}</CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
+          <SourceSettings
+            sources={sources}
+            selected={sourceAgent}
+            onSelect={setSourceAgent}
+            error={sourceError}
+            busy={sourceBusy}
+            onAdd={async () => {
+              try {
+                setSourceBusy(true);
+                setSourceError("");
+                const path = await api.chooseSourceDir();
+                if (!path) return;
+                await api.validateSourceDir(sourceAgent, path);
+                await api.addSourceDir(sourceAgent, path);
+                await api.refreshData();
+                setSources(await api.getSources());
+              } catch (error) { setSourceError(String(error)); }
+              finally { setSourceBusy(false); }
+            }}
+          />
           <div className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-border p-3">
             <div className="max-w-xl">
               <div className="text-sm font-medium">{t("settings.qoderCnRecording")}</div>
@@ -739,7 +813,7 @@ export function SettingsPage({
                             className="h-4 w-4 shrink-0 text-foreground"
                           />
                         )}
-                        <span className="truncate text-sm font-medium">
+                        <span className="truncate text-sm font-medium" title={agentLabel(s.agent)}>
                           {agentLabel(s.agent)}
                         </span>
                       </div>
@@ -755,8 +829,27 @@ export function SettingsPage({
                         className="mt-1 break-all font-mono text-[11px] leading-relaxed text-muted-foreground"
                       >
                         {d}
+                        {s.customDirs.includes(d) && <button disabled={sourceBusy} className="ml-2 underline disabled:opacity-50" onClick={async () => {
+                          try {
+                            setSourceBusy(true);
+                            setSourceError("");
+                            await api.removeSourceDir(s.agent, d);
+                            await api.refreshData();
+                            setSources(await api.getSources());
+                          } catch (error) { setSourceError(String(error)); }
+                          finally { setSourceBusy(false); }
+                        }}>{t("settings.removeSource")}</button>}
                       </div>
                     ))}
+                    {s.capability === "discovery-only" && <p className="mt-1 text-xs text-muted-foreground">{t("settings.discoveryOnly")}</p>}
+                    {s.capability === "read" && (
+                      <div className="mt-2 space-y-1 text-xs text-muted-foreground">
+                        <p>{t("settings.sourceScan")} · {s.lastScanMs ? formatDateTime(s.lastScanMs) : t("settings.sourceNever")}</p>
+                        <p>{t("settings.sourceSuccess")} · {s.lastSuccessMs ? formatDateTime(s.lastSuccessMs) : t("settings.sourceNever")}</p>
+                        <p>{t("settings.files", { n: s.fileCount })} · {t("settings.sourceRecords", { n: s.recordCount })}</p>
+                        <p className="break-all">{s.reason || (s.fileCount === 0 ? t("settings.sourceEmpty") : s.recordCount === 0 ? t("settings.sourceNoUsage") : "")}</p>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -918,6 +1011,8 @@ export function SettingsPage({
           )}
         </CardContent>
       </Card>
+      <PricingRules unpricedModels={pricing?.unpricedModels ?? []} />
+      <BudgetSettings />
     </div>
   );
 }

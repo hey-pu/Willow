@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/table";
 import { Skeleton } from "@/components/ui/skeleton";
 import { LoadError } from "@/components/LoadError";
+import { ReportExport } from "@/components/ReportExport";
 import {
   CostTrendChart,
   TokenTrendChart,
@@ -140,6 +141,9 @@ export function TrendsPage({
 
   return (
     <div className="space-y-4">
+      <div className="flex justify-end">
+        <ReportExport request={{ kind: "trends", query: params, granularity }} />
+      </div>
       {!hourly && (
         <div className="flex justify-end">
           <div className="flex rounded-lg border border-border p-0.5">

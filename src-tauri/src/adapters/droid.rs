@@ -21,10 +21,14 @@ pub fn data_dirs() -> Vec<PathBuf> {
 }
 
 pub fn collect_files() -> Vec<PathBuf> {
+    collect_files_in(&data_dirs())
+}
+
+pub fn collect_files_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for dir in data_dirs() {
+    for dir in dirs {
         util::walk_files(
-            &dir,
+            dir,
             &|p| {
                 p.file_name()
                     .and_then(|n| n.to_str())
@@ -158,6 +162,9 @@ pub fn parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
         cache_creation_5m: cache_creation,
         cache_creation_1h: 0,
         cache_read_tokens: cache_read,
+        cache_usage_known: ["inputTokens", "cacheReadTokens", "cacheCreationTokens"]
+            .iter().all(|key| usage.get(*key).and_then(Value::as_u64).is_some()),
+        cache_write_tier_known: false,
         cost_usd: None,
         // Cumulative session snapshot: one row per session, latest wins.
         dedup_key: Some(format!("droid:{session_id}")),

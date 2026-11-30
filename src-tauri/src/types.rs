@@ -22,6 +22,8 @@ pub struct UsageRecord {
     /// 1-hour ephemeral cache creation tokens (billed at 2x input rate).
     pub cache_creation_1h: u64,
     pub cache_read_tokens: u64,
+    pub cache_usage_known: bool,
+    pub cache_write_tier_known: bool,
     /// Pre-computed cost from the log file (costUSD), if present.
     pub cost_usd: Option<f64>,
     /// Uniqueness key for deduplication (messageId:requestId for Claude).

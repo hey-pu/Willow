@@ -1,5 +1,5 @@
 import { useTokenFormatter } from "@/lib/tokenUnits";
-import { useMemo } from "react";
+import { useMemo, type CSSProperties } from "react";
 import {
   Area,
   AreaChart,
@@ -7,7 +7,6 @@ import {
   BarChart,
   CartesianGrid,
   Cell,
-  Legend,
   Pie,
   PieChart,
   ResponsiveContainer,
@@ -15,7 +14,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import type { DailyRow } from "@/lib/api";
+import type { DailyRow, PrimaryMetric } from "@/lib/api";
 import {
   agentColor,
   agentLabel,
@@ -26,12 +25,38 @@ import { useI18n } from "@/lib/i18n";
 
 const AXIS_STYLE = { fontSize: 11, fill: "var(--muted-foreground)" };
 const GRID_STROKE = "var(--border)";
-const TOOLTIP_STYLE = {
+const TOOLTIP_STYLE: CSSProperties = {
   backgroundColor: "var(--card)",
   border: "1px solid var(--border)",
   borderRadius: 8,
   fontSize: 12,
+  maxWidth: "min(20rem, calc(100vw - 2rem))",
+  overflowWrap: "anywhere",
+  whiteSpace: "normal",
 };
+
+function ChartLegend({
+  items,
+  className,
+}: {
+  items: { key: string; name: string; color: string }[];
+  className: string;
+}) {
+  return (
+    <ul className={className} tabIndex={0}>
+      {items.map((item) => (
+        <li
+          key={item.key}
+          className="flex min-w-0 max-w-full items-center gap-1.5 text-xs"
+          style={{ color: item.color }}
+        >
+          <span className="h-2.5 w-2.5 shrink-0 rounded-sm" style={{ backgroundColor: item.color }} />
+          <span className="min-w-0 truncate" title={item.name}>{item.name}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
 
 /** Bucket size of the rows a chart is given; always passed explicitly by
  *  the caller (never guessed from the gaps between dates). */
@@ -124,60 +149,70 @@ function shortDate(d: string): string {
 export function CostTrendChart({
   rows,
   granularity,
+  metric = "cost",
 }: {
   rows: DailyRow[];
   granularity: Granularity;
+  metric?: PrimaryMetric;
 }) {
+  const { t } = useI18n();
+  const formatTokens = useTokenFormatter();
+  const formatValue = metric === "tokens" ? (value: number) => `${formatTokens(value)} ${t("unit.tok")}` : formatCost;
   const { data, agents } = useMemo(
-    () => pivotDailyByAgent(rows, "cost", granularity),
-    [rows, granularity],
+    () => pivotDailyByAgent(rows, metric === "tokens" ? "totalTokens" : "cost", granularity),
+    [rows, granularity, metric],
   );
   return (
-    <ResponsiveContainer width="100%" height={280}>
-      <AreaChart data={data} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
-        <CartesianGrid strokeDasharray="3 3" stroke={GRID_STROKE} />
-        <XAxis dataKey="date" tick={AXIS_STYLE} tickFormatter={shortDate} />
-        <YAxis tick={AXIS_STYLE} tickFormatter={(v) => formatCost(v)} width={70} />
-        <Tooltip
-          content={({ active, payload, label }) => {
-            // Zero-cost agents are invisible in the stack; hide their
-            // "$0.0000" rows in the tooltip too.
-            const items = (payload ?? []).filter((p) => Number(p.value) > 0);
-            if (!active || items.length === 0) return null;
-            return (
-              <div style={{ ...TOOLTIP_STYLE, padding: "8px 12px" }}>
-                <div style={{ marginBottom: 4 }}>{label}</div>
-                {items.map((p) => (
-                  <div
-                    key={String(p.dataKey)}
-                    style={{ color: agentColor(String(p.dataKey)) }}
-                  >
-                    {agentLabel(String(p.dataKey))} : {formatCost(Number(p.value))}
-                  </div>
-                ))}
-              </div>
-            );
-          }}
-        />
-        <Legend formatter={(v) => agentLabel(String(v))} />
-        {agents.map((agent) => (
-          // Fill-only stacked bands: an agent's usage is its band
-          // thickness. No per-series stroke or hover dot — a zero-usage
-          // series would otherwise draw its line and dot on top of the
-          // band below it, reading as if it had that band's value.
-          <Area
-            key={agent}
-            type="monotone"
-            dataKey={agent}
-            stackId="cost"
-            stroke="none"
-            fill={agentColor(agent)}
-            fillOpacity={0.45}
-            activeDot={false}
+    <div className="min-w-0">
+      <ResponsiveContainer width="100%" height={240}>
+        <AreaChart data={data} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" stroke={GRID_STROKE} />
+          <XAxis dataKey="date" tick={AXIS_STYLE} tickFormatter={shortDate} />
+          <YAxis tick={AXIS_STYLE} tickFormatter={(value) => metric === "tokens" ? formatTokens(value) : formatCost(value)} width={70} />
+          <Tooltip
+            content={({ active, payload, label }) => {
+              // Zero-cost agents are invisible in the stack; hide their
+              // "$0.0000" rows in the tooltip too.
+              const items = (payload ?? []).filter((p) => Number(p.value) > 0);
+              if (!active || items.length === 0) return null;
+              return (
+                <div style={{ ...TOOLTIP_STYLE, padding: "8px 12px" }}>
+                  <div style={{ marginBottom: 4 }}>{label}</div>
+                  {items.map((p) => (
+                    <div
+                      key={String(p.dataKey)}
+                      style={{ color: agentColor(String(p.dataKey)) }}
+                    >
+                      {agentLabel(String(p.dataKey))} : {formatValue(Number(p.value))}
+                    </div>
+                  ))}
+                </div>
+              );
+            }}
           />
-        ))}
-      </AreaChart>
-    </ResponsiveContainer>
+          {agents.map((agent) => (
+            // Fill-only stacked bands: an agent's usage is its band
+            // thickness. No per-series stroke or hover dot — a zero-usage
+            // series would otherwise draw its line and dot on top of the
+            // band below it, reading as if it had that band's value.
+            <Area
+              key={agent}
+              type="monotone"
+              dataKey={agent}
+              stackId={metric}
+              stroke="none"
+              fill={agentColor(agent)}
+              fillOpacity={0.45}
+              activeDot={false}
+            />
+          ))}
+        </AreaChart>
+      </ResponsiveContainer>
+      <ChartLegend
+        className="trend-legend"
+        items={agents.map((agent) => ({ key: agent, name: agentLabel(agent), color: agentColor(agent) }))}
+      />
+    </div>
   );
 }
 
@@ -225,24 +260,30 @@ export function TokenTrendChart({
   ];
 
   return (
-    <ResponsiveContainer width="100%" height={280}>
-      <BarChart data={data} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
-        <CartesianGrid strokeDasharray="3 3" stroke={GRID_STROKE} />
-        <XAxis dataKey="date" tick={AXIS_STYLE} tickFormatter={shortDate} />
-        <YAxis tick={AXIS_STYLE} tickFormatter={(v) => formatTokens(v)} width={70} />
-        <Tooltip
-          contentStyle={TOOLTIP_STYLE}
-          formatter={(v, name) => [
-            formatTokens(Number(v ?? 0)),
-            series.find((s) => s.key === name)?.label ?? String(name),
-          ]}
-        />
-        <Legend formatter={(v) => series.find((s) => s.key === v)?.label ?? String(v)} />
-        {series.map((s) => (
-          <Bar key={s.key} dataKey={s.key} stackId="tokens" fill={s.color} />
-        ))}
-      </BarChart>
-    </ResponsiveContainer>
+    <div className="min-w-0">
+      <ResponsiveContainer width="100%" height={240}>
+        <BarChart data={data} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" stroke={GRID_STROKE} />
+          <XAxis dataKey="date" tick={AXIS_STYLE} tickFormatter={shortDate} />
+          <YAxis tick={AXIS_STYLE} tickFormatter={(v) => formatTokens(v)} width={70} />
+          <Tooltip
+            contentStyle={TOOLTIP_STYLE}
+            itemStyle={{ whiteSpace: "normal", overflowWrap: "anywhere" }}
+            formatter={(v, name) => [
+              formatTokens(Number(v ?? 0)),
+              series.find((s) => s.key === name)?.label ?? String(name),
+            ]}
+          />
+          {series.map((s) => (
+            <Bar key={s.key} dataKey={s.key} stackId="tokens" fill={s.color} />
+          ))}
+        </BarChart>
+      </ResponsiveContainer>
+      <ChartLegend
+        className="trend-legend"
+        items={series.map((entry) => ({ key: entry.key, name: entry.label, color: entry.color }))}
+      />
+    </div>
   );
 }
 
@@ -278,59 +319,37 @@ export function DistributionPie({
     };
   }, [data]);
   return (
-    <ResponsiveContainer width="100%" height={260}>
-      <PieChart>
-        <Pie
-          data={sorted}
-          dataKey="value"
-          nameKey="name"
-          innerRadius={55}
-          outerRadius={90}
-          paddingAngle={2}
-          strokeWidth={0}
-        >
-          {sorted.map((d) => (
-            <Cell key={d.key} fill={colorOf(d.key)} />
-          ))}
-        </Pie>
-        <Tooltip
-          contentStyle={TOOLTIP_STYLE}
-          formatter={(v, name) => [valueFormatter(Number(v ?? 0)), String(name)]}
+    <div className="distribution-chart">
+      <div className="distribution-layout">
+        <div className="distribution-plot">
+          <ResponsiveContainer width="100%" height="100%">
+            <PieChart>
+              <Pie
+                data={sorted}
+                dataKey="value"
+                nameKey="name"
+                innerRadius={55}
+                outerRadius={90}
+                paddingAngle={2}
+                strokeWidth={0}
+              >
+                {sorted.map((d) => (
+                  <Cell key={d.key} fill={colorOf(d.key)} />
+                ))}
+              </Pie>
+              <Tooltip
+                contentStyle={TOOLTIP_STYLE}
+                itemStyle={{ whiteSpace: "normal", overflowWrap: "anywhere" }}
+                formatter={(v, name) => [valueFormatter(Number(v ?? 0)), String(name)]}
+              />
+            </PieChart>
+          </ResponsiveContainer>
+        </div>
+        <ChartLegend
+          className="distribution-legend"
+          items={sorted.map((entry) => ({ key: entry.key, name: entry.name, color: colorOf(entry.key) }))}
         />
-        <Legend
-          layout="vertical"
-          align="right"
-          verticalAlign="middle"
-          wrapperStyle={{ fontSize: 12 }}
-          content={() => (
-            <ul style={{ listStyle: "none", margin: 0, padding: 0 }}>
-              {sorted.map((d) => (
-                <li
-                  key={d.key}
-                  style={{
-                    color: colorOf(d.key),
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 6,
-                    marginBottom: 4,
-                  }}
-                >
-                  <span
-                    style={{
-                      width: 10,
-                      height: 10,
-                      borderRadius: 2,
-                      flexShrink: 0,
-                      background: colorOf(d.key),
-                    }}
-                  />
-                  {d.name}
-                </li>
-              ))}
-            </ul>
-          )}
-        />
-      </PieChart>
-    </ResponsiveContainer>
+      </div>
+    </div>
   );
 }

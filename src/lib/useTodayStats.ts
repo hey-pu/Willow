@@ -18,6 +18,7 @@ export interface TodayStats {
   byAgent: AgentBreakdown[];
   /** This calendar month's cost (null unless `month` was requested). */
   monthCost: number | null;
+  monthTokens: number | null;
   /** Today's cost per local hour, 24 slots (null unless `hourly`). */
   hourly: number[] | null;
   /** Active block of the most recently active agent (blocks are per agent). */
@@ -64,6 +65,7 @@ async function fetchTodayStats(
     todayRequests: overview.totals.requests,
     byAgent: overview.byAgent,
     monthCost: monthOverview ? monthOverview.totals.cost : null,
+    monthTokens: monthOverview ? monthOverview.totals.totalTokens : null,
     hourly: hourlyCost,
     activeBlock: block,
   };

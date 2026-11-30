@@ -4,6 +4,7 @@ pub mod codebuff;
 pub mod codex;
 pub mod copilot;
 pub mod droid;
+pub mod dsh;
 pub mod gemini;
 pub mod goose;
 pub mod hermes;
@@ -122,6 +123,13 @@ pub const ALL: &[AdapterDef] = &[
         parse_append: None,
     },
     AdapterDef {
+        agent: dsh::AGENT,
+        data_dirs: dsh::data_dirs,
+        collect_files: dsh::collect_files,
+        parse_file: dsh::parse_file,
+        parse_append: None,
+    },
+    AdapterDef {
         agent: goose::AGENT,
         data_dirs: goose::data_dirs,
         collect_files: goose::collect_files,
@@ -181,4 +189,29 @@ pub const ALL: &[AdapterDef] = &[
 
 pub fn by_agent(agent: &str) -> Option<&'static AdapterDef> {
     ALL.iter().find(|a| a.agent == agent)
+}
+
+pub fn collect_files_in(agent: &str, dirs: &[PathBuf]) -> Vec<PathBuf> {
+    match agent {
+        claude::AGENT => claude::collect_files_in(dirs),
+        codex::AGENT => codex::collect_files_in(dirs),
+        kimi::AGENT => kimi::collect_files_in(dirs),
+        gemini::AGENT => gemini::collect_files_in(dirs),
+        opencode::AGENT => opencode::collect_files_in(dirs),
+        openclaw::AGENT => openclaw::collect_files_in(dirs),
+        copilot::AGENT => copilot::collect_files_in(dirs),
+        qwen::AGENT => qwen::collect_files_in(dirs),
+        amp::AGENT => amp::collect_files_in(dirs),
+        droid::AGENT => droid::collect_files_in(dirs),
+        dsh::AGENT => dsh::collect_files_in(dirs),
+        goose::AGENT => goose::collect_files_in(dirs),
+        kilo::AGENT => kilo::collect_files_in(dirs),
+        codebuff::AGENT => codebuff::collect_files_in(dirs),
+        hermes::AGENT => hermes::collect_files_in(dirs),
+        pi::AGENT => pi::collect_files_in(dirs),
+        qoder::IDE_AGENT => qoder::ide_collect_files_in(dirs),
+        qoder::CN_AGENT => qoder::cn_collect_files_in(dirs),
+        workbuddy::AGENT => workbuddy::collect_files_in(dirs),
+        _ => Vec::new(),
+    }
 }

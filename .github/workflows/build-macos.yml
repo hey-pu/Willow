@@ -44,7 +44,7 @@ jobs:
           RUST_TARGET: ${{ matrix.target }}
           APP_ARCH: ${{ matrix.arch }}
         run: |
-          pnpm tauri build --bundles dmg --target "$RUST_TARGET"
+          pnpm tauri build --bundles dmg --target "$RUST_TARGET" --config '{"bundle":{"createUpdaterArtifacts":false}}'
           shopt -s nullglob
           images=(src-tauri/target/"$RUST_TARGET"/release/bundle/dmg/*.dmg)
           test "${#images[@]}" -eq 1

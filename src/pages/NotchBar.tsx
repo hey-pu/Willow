@@ -534,14 +534,14 @@ export function NotchBar() {
                     {segments.map((s) => (
                       <span
                         key={s.key}
-                        className="flex items-center gap-1.5 text-[11px]"
+                        className="flex min-w-0 max-w-full items-center gap-1.5 text-[11px]"
                       >
                         <span
-                          className="h-[6px] w-[6px] rounded-full"
+                          className="h-[6px] w-[6px] shrink-0 rounded-full"
                           style={{ backgroundColor: s.color }}
                         />
-                        <span className="text-white/55">{s.label}</span>
-                        <span className="font-medium tabular-nums text-white/85">
+                        <span className="min-w-0 max-w-32 truncate text-white/55" title={s.label}>{s.label}</span>
+                        <span className="shrink-0 font-medium tabular-nums text-white/85">
                           {formatCost(s.cost)}
                         </span>
                       </span>

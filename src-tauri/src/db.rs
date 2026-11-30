@@ -12,11 +12,7 @@ use crate::cost::{calculate_cost, calculate_cost_with, TokenCounts};
 use crate::pricing::PricingMap;
 use crate::types::UsageRecord;
 
-/// Bump when parsing semantics change so every file is re-parsed. Stored
-/// usage is kept across bumps: rows of files that still exist are
-/// replaced by the re-parse, rows of files their agent has since deleted
-/// stay as history. (Pricing changes need no bump — see `reprice`.)
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 7;
 
 /// Lock a mutex even if a panicking thread poisoned it: every write here
 /// is transactional, so the data behind it is still consistent.
@@ -29,6 +25,12 @@ pub fn open(db_path: &Path) -> Result<Connection, String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let mut conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if version > SCHEMA_VERSION {
+        return Err(format!("Unsupported Willow database version {version}"));
+    }
     use rusqlite::functions::FunctionFlags;
     conn.create_scalar_function(
         "willow_fold",
@@ -55,6 +57,8 @@ pub fn open(db_path: &Path) -> Result<Connection, String> {
            cache_creation_5m INTEGER NOT NULL,
            cache_creation_1h INTEGER NOT NULL,
            cache_read_tokens INTEGER NOT NULL,
+           cache_usage_known INTEGER NOT NULL DEFAULT 0,
+           cache_write_tier_known INTEGER NOT NULL DEFAULT 0,
            total_tokens INTEGER NOT NULL,
            request_count INTEGER NOT NULL DEFAULT 1,
            cost_usd REAL,
@@ -77,13 +81,7 @@ pub fn open(db_path: &Path) -> Result<Connection, String> {
     )
     .map_err(|e| e.to_string())?;
 
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(|e| e.to_string())?;
-    if version > SCHEMA_VERSION {
-        return Err(format!("Unsupported Willow database version {version}"));
-    }
-    if version < SCHEMA_VERSION {
+    if version < 5 {
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let has_count: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('entries') WHERE name = 'request_count')",
@@ -95,16 +93,55 @@ pub fn open(db_path: &Path) -> Result<Connection, String> {
             )
             .map_err(|e| e.to_string())?;
         }
-        tx.execute_batch(&format!(
+        tx.execute_batch(
             "DROP TABLE IF EXISTS scanned_files;
              INSERT OR IGNORE INTO copilot_shutdown_coverage
              SELECT file_path, session_id, model, MAX(CASE WHEN total_tokens > 0 THEN timestamp_ms END), MAX(timestamp_ms)
              FROM entries WHERE agent = 'copilot' AND dedup_key GLOB 'copilot:shutdown:*'
              GROUP BY file_path, session_id, model;
              DELETE FROM meta WHERE key = 'pricing_fingerprint';
-             PRAGMA user_version = {SCHEMA_VERSION};"
-        ))
+             PRAGMA user_version = 5;",
+        )
         .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+    if version < 7 {
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let has_cache_metadata: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('entries')
+                 WHERE name = 'cache_usage_known')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !has_cache_metadata {
+            tx.execute_batch(
+                "ALTER TABLE entries ADD COLUMN cache_usage_known INTEGER NOT NULL DEFAULT 0",
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let has_write_tier: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('entries')
+             WHERE name='cache_write_tier_known')", [], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if !has_write_tier {
+            tx.execute_batch(
+                "ALTER TABLE entries ADD COLUMN cache_write_tier_known INTEGER NOT NULL DEFAULT 0",
+            ).map_err(|e| e.to_string())?;
+        }
+        let has_scanned_files: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='scanned_files')",
+            [],
+            |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if has_scanned_files {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS cache_metadata_rescans (path TEXT PRIMARY KEY NOT NULL);
+                 INSERT OR IGNORE INTO cache_metadata_rescans(path) SELECT path FROM scanned_files;",
+            ).map_err(|e| e.to_string())?;
+        }
+        tx.execute_batch("PRAGMA user_version = 7;").map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
     }
     conn.execute_batch(
@@ -119,7 +156,15 @@ pub fn open(db_path: &Path) -> Result<Connection, String> {
            tail_hash INTEGER,
            state TEXT
          );
-         CREATE TABLE IF NOT EXISTS pending_rescans (path TEXT PRIMARY KEY NOT NULL);",
+         CREATE TABLE IF NOT EXISTS pending_rescans (path TEXT PRIMARY KEY NOT NULL);
+         CREATE TABLE IF NOT EXISTS cache_metadata_rescans (path TEXT PRIMARY KEY NOT NULL);
+         CREATE TABLE IF NOT EXISTS source_diagnostics (
+           agent TEXT PRIMARY KEY,
+           last_scan_ms INTEGER NOT NULL,
+           last_success_ms INTEGER,
+           file_count INTEGER NOT NULL,
+           reason TEXT
+         );",
     )
     .map_err(|e| e.to_string())?;
     Ok(conn)
@@ -261,6 +306,7 @@ struct Parsed<'a> {
     tail_hash: Option<i64>,
     state: Option<String>,
     coverage: Option<copilot::SessionCoverage>,
+    metadata_only: bool,
 }
 
 type CopilotHistory = HashMap<String, HashMap<String, copilot::ShutdownCoverage>>;
@@ -315,11 +361,75 @@ pub fn scan_all(
     scan_sources(conn, pricing, sources, on_progress)
 }
 
-fn scan_sources(
+pub fn scan_with_sources(
+    conn: &Mutex<Connection>,
+    pricing: &PricingMap,
+    custom_dirs: &std::collections::BTreeMap<String, Vec<PathBuf>>,
+    on_progress: impl FnMut(usize, usize),
+) -> Result<ScanStats, String> {
+    scan_with_adapters(conn, pricing, custom_dirs, adapters::ALL, on_progress)
+}
+
+fn scan_with_adapters(
+    conn: &Mutex<Connection>,
+    pricing: &PricingMap,
+    custom_dirs: &std::collections::BTreeMap<String, Vec<PathBuf>>,
+    adapters: &'static [AdapterDef],
+    on_progress: impl FnMut(usize, usize),
+) -> Result<ScanStats, String> {
+    let mut seen = HashSet::new();
+    let sources = adapters.iter().flat_map(|adapter| {
+        let dirs = custom_dirs.get(adapter.agent).into_iter().flatten().cloned()
+            .filter_map(|dir| std::fs::canonicalize(&dir).ok())
+            .collect::<HashSet<_>>().into_iter().collect::<Vec<_>>();
+        let mut files = (adapter.collect_files)();
+        files.extend(adapters::collect_files_in(adapter.agent, &dirs));
+        files.into_iter().map(move |file| (adapter, file))
+    }).filter(|(_, file)| {
+        let canonical = std::fs::canonicalize(file).unwrap_or_else(|_| file.clone());
+        seen.insert(canonical)
+    }).collect::<Vec<_>>();
+    let mut errors = HashMap::new();
+    for adapter in adapters {
+        for dir in (adapter.data_dirs)().into_iter()
+            .chain(custom_dirs.get(adapter.agent).into_iter().flatten().cloned())
+        {
+            if let Err(error) = check_source_directory(&dir) {
+                errors.insert(adapter.agent.to_string(), error);
+            }
+        }
+    }
+    scan_sources_inner(conn, pricing, sources, on_progress, true, Some(errors))
+}
+
+fn check_source_directory(dir: &Path) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("{}: {error}", dir.display()))?;
+        let kind = entry.file_type().map_err(|error| format!("{}: {error}", entry.path().display()))?;
+        if kind.is_dir() {
+            check_source_directory(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn scan_sources(
+    conn: &Mutex<Connection>,
+    pricing: &PricingMap,
+    sources: impl IntoIterator<Item = (&'static AdapterDef, PathBuf)>,
+    on_progress: impl FnMut(usize, usize),
+) -> Result<ScanStats, String> {
+    scan_sources_inner(conn, pricing, sources, on_progress, false, None)
+}
+
+fn scan_sources_inner(
     conn: &Mutex<Connection>,
     pricing: &PricingMap,
     sources: impl IntoIterator<Item = (&'static AdapterDef, PathBuf)>,
     mut on_progress: impl FnMut(usize, usize),
+    preserve_missing: bool,
+    mut diagnostics: Option<HashMap<String, String>>,
 ) -> Result<ScanStats, String> {
     let started = std::time::Instant::now();
     let mut stats = ScanStats {
@@ -341,6 +451,9 @@ fn scan_sources(
                 size,
             });
         } else {
+            if let Some(errors) = diagnostics.as_mut() {
+                errors.insert(adapter.agent.to_string(), format!("Cannot read {}", file.display()));
+            }
             unavailable.insert(path);
         }
     }
@@ -365,7 +478,7 @@ fn scan_sources(
     // diff, and forget files that disappeared. Their entries are kept:
     // agents prune old logs (Claude Code after 30 days by default), and
     // that history should stay in the dashboard.
-    let (changed, mut known) = {
+    let (changed, mut known, metadata_pending, stamps) = {
         let guard = lock(conn);
         let known: HashMap<String, Known> = {
             let mut stmt = guard
@@ -396,6 +509,9 @@ fn scan_sources(
             .collect();
         let (mut changed, mut deleted) = diff_files(&current, &stamps);
         deleted.retain(|path| !unavailable.contains(path));
+        if preserve_missing {
+            deleted.clear();
+        }
         let pending = {
             let mut stmt = guard
                 .prepare("SELECT path FROM pending_rescans")
@@ -407,6 +523,20 @@ fn scan_sources(
                 .map_err(|e| e.to_string())?
         };
         let touched = expand_cross_file_agents(&current, &mut changed, &pending);
+        let metadata_pending = {
+            let mut stmt = guard
+                .prepare("SELECT path FROM cache_metadata_rescans")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<HashSet<_>>>()
+                .map_err(|e| e.to_string())?
+        };
+        let already: HashSet<usize> = changed.iter().copied().collect();
+        changed.extend(current.iter().enumerate().filter(|(index, file)| {
+            !already.contains(index) && metadata_pending.contains(&file.path)
+        }).map(|(index, _)| index));
         if !deleted.is_empty() || !touched.is_empty() {
             let mut guard = guard;
             let tx = guard.transaction().map_err(|e| e.to_string())?;
@@ -419,6 +549,8 @@ fn scan_sources(
             for gone in &deleted {
                 tx.execute("DELETE FROM pending_rescans WHERE path = ?", [gone])
                     .map_err(|e| e.to_string())?;
+                tx.execute("DELETE FROM cache_metadata_rescans WHERE path = ?", [gone])
+                    .map_err(|e| e.to_string())?;
                 tx.execute("DELETE FROM scanned_files WHERE path = ?1", params![gone])
                     .map_err(|e| e.to_string())?;
                 tx.execute("DELETE FROM codex_copies WHERE path = ?", [gone])
@@ -427,7 +559,7 @@ fn scan_sources(
             for gone in &deleted {
                 tx.execute(
                     "UPDATE entries SET file_path = (SELECT MIN(path) FROM codex_copies WHERE dedup_key = entries.dedup_key)
-                     WHERE file_path = ? AND agent = 'codex' AND EXISTS (
+                     WHERE file_path = ? AND agent IN ('codex','deepseek-harness') AND EXISTS (
                        SELECT 1 FROM codex_copies WHERE dedup_key = entries.dedup_key
                      )", [gone],
                 ).map_err(|e| e.to_string())?;
@@ -435,7 +567,7 @@ fn scan_sources(
             tx.commit().map_err(|e| e.to_string())?;
             stats.files_removed = deleted.len();
         }
-        (changed, known)
+        (changed, known, metadata_pending, stamps)
     };
 
     let history = if changed.iter().any(|&i| {
@@ -451,12 +583,21 @@ fn scan_sources(
     // take the lock briefly to write the whole batch in one transaction.
     let total_changed = changed.len();
     let mut done = 0usize;
+    let mut successfully_read = HashSet::new();
     for chunk in changed.chunks(WRITE_CHUNK) {
         let mut batch: Vec<Parsed> = Vec::with_capacity(chunk.len());
         for &idx in chunk {
             let fm = &current[idx];
-            if let Some(parsed) = parse_one(fm, known.remove(&fm.path), pricing, &history) {
-                batch.push(parsed);
+            let refresh_metadata = metadata_pending.contains(&fm.path)
+                && stamps.get(&fm.path) == Some(&(fm.mtime_ms, fm.size))
+                && fm.adapter.agent != copilot::AGENT;
+            match parse_one(fm, known.remove(&fm.path), pricing, &history, refresh_metadata) {
+                Ok(parsed) => batch.push(parsed),
+                Err(error) => {
+                    if let Some(errors) = diagnostics.as_mut() {
+                        errors.insert(fm.adapter.agent.to_string(), error);
+                    }
+                }
             }
             done += 1;
             on_progress(done, total_changed);
@@ -464,7 +605,34 @@ fn scan_sources(
 
         let mut guard = lock(conn);
         let tx = guard.transaction().map_err(|e| e.to_string())?;
+        let mut committed_files = Vec::new();
         for p in &batch {
+            if p.fm.adapter.agent == adapters::dsh::AGENT {
+                if let Some(error) = dsh_copy_conflict(&tx, p)? {
+                    if let Some(errors) = diagnostics.as_mut() {
+                        errors.insert(p.fm.adapter.agent.to_string(), error);
+                    }
+                    continue;
+                }
+            }
+            if p.metadata_only {
+                for (record, _) in &p.records {
+                    if let Some(key) = &record.dedup_key {
+                        tx.execute(
+                            "UPDATE entries SET cache_usage_known=?2,cache_write_tier_known=?8 WHERE dedup_key=?1
+                             AND input_tokens=?3 AND output_tokens=?4 AND cache_creation_5m=?5
+                             AND cache_creation_1h=?6 AND cache_read_tokens=?7",
+                            params![key, record.cache_usage_known, record.input_tokens, record.output_tokens,
+                                record.cache_creation_5m, record.cache_creation_1h, record.cache_read_tokens,
+                                record.cache_write_tier_known],
+                        ).map_err(|error| error.to_string())?;
+                    }
+                }
+                tx.execute("DELETE FROM cache_metadata_rescans WHERE path = ?", [&p.fm.path])
+                    .map_err(|error| error.to_string())?;
+                committed_files.push(p);
+                continue;
+            }
             if let Some(coverage) = &p.coverage {
                 tx.execute(
                     "DELETE FROM copilot_shutdown_coverage WHERE file_path = ?",
@@ -491,6 +659,8 @@ fn scan_sources(
                 let unique_location = codex_location(&p.fm.file)
                     .is_some_and(|location| codex_locations.get(&location) == Some(&1));
                 reconcile_codex(&tx, p, unique_location).map_err(|e| e.to_string())?;
+            } else if p.fm.adapter.agent == adapters::dsh::AGENT {
+                reconcile_source_copies(&tx, p, "dsh:*").map_err(|e| e.to_string())?;
             } else if p.full {
                 tx.execute(
                     "DELETE FROM entries WHERE file_path = ?1",
@@ -501,9 +671,9 @@ fn scan_sources(
             for (rec, cost) in &p.records {
                 let written = insert_record(&tx, &p.fm.path, rec, *cost)?;
                 stats.entries_inserted += written;
-                if written == 0 && rec.agent == adapters::codex::AGENT {
+                if written == 0 && matches!(rec.agent.as_str(), adapters::codex::AGENT | adapters::dsh::AGENT) {
                     if let Some(key) = rec.dedup_key.as_deref() {
-                        remember_codex_copy(&tx, key, &p.fm.path, &present)
+                        remember_source_copy(&tx, key, &p.fm.path, &present)
                             .map_err(|e| e.to_string())?;
                     }
                 }
@@ -525,15 +695,36 @@ fn scan_sources(
                 ],
             )
             .map_err(|e| e.to_string())?;
-            if CROSS_FILE_AGENTS.contains(&p.fm.adapter.agent) {
-                tx.execute("DELETE FROM pending_rescans WHERE path = ?", [&p.fm.path])
-                    .map_err(|e| e.to_string())?;
-            }
+            tx.execute("DELETE FROM pending_rescans WHERE path = ?", [&p.fm.path])
+                .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM cache_metadata_rescans WHERE path = ?", [&p.fm.path])
+                .map_err(|e| e.to_string())?;
+            committed_files.push(p);
         }
         tx.commit().map_err(|e| e.to_string())?;
-        stats.files_parsed += batch.len();
+        stats.files_parsed += committed_files.len();
+        for parsed in committed_files {
+            successfully_read.insert(parsed.fm.adapter.agent);
+        }
     }
 
+    if let Some(errors) = diagnostics {
+        let now = chrono::Utc::now().timestamp_millis();
+        let guard = lock(conn);
+        for adapter in adapters::ALL {
+            let count = current.iter().filter(|file| file.adapter.agent == adapter.agent).count();
+            let reason = errors.get(adapter.agent);
+            let success = successfully_read.contains(adapter.agent).then_some(now);
+            guard.execute(
+                "INSERT INTO source_diagnostics(agent,last_scan_ms,last_success_ms,file_count,reason)
+                 VALUES (?1,?2,?3,?4,?5)
+                 ON CONFLICT(agent) DO UPDATE SET last_scan_ms=excluded.last_scan_ms,
+                 last_success_ms=COALESCE(excluded.last_success_ms,source_diagnostics.last_success_ms),
+                 file_count=excluded.file_count,reason=excluded.reason",
+                params![adapter.agent, now, success, count as i64, reason],
+            ).map_err(|error| error.to_string())?;
+        }
+    }
     stats.duration_ms = started.elapsed().as_millis();
     Ok(stats)
 }
@@ -547,7 +738,8 @@ fn parse_one<'a>(
     known: Option<Known>,
     pricing: &PricingMap,
     history: &CopilotHistory,
-) -> Option<Parsed<'a>> {
+    metadata_only: bool,
+) -> Result<Parsed<'a>, String> {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
         || -> adapters::ParseResult<_> {
             let Some(parse_append) = fm.adapter.parse_append else {
@@ -565,7 +757,7 @@ fn parse_one<'a>(
                 ));
             };
             let mut resume = None;
-            if let Some(k) = known.filter(|k| k.parsed_bytes > 0 && fm.size >= k.parsed_bytes) {
+            if let Some(k) = known.filter(|k| !metadata_only && k.parsed_bytes > 0 && fm.size >= k.parsed_bytes) {
                 if let Some(saved) = k.tail_hash {
                     if jsonl::tail_hash(&fm.file, k.parsed_bytes as u64)? == saved {
                         resume = Some(k);
@@ -591,12 +783,10 @@ fn parse_one<'a>(
     let (mut records, parsed_bytes, tail_hash, state, full, coverage) = match outcome {
         Ok(Ok(parsed)) => parsed,
         Ok(Err(error)) => {
-            eprintln!("willow: could not parse {}: {error}", fm.path);
-            return None;
+            return Err(format!("{}: {error}", fm.path));
         }
         Err(_) => {
-            eprintln!("willow: parser panicked on {}", fm.path);
-            return None;
+            return Err(format!("{}: parser failed", fm.path));
         }
     };
     if fm.adapter.agent == copilot::AGENT && coverage.is_none() {
@@ -617,12 +807,12 @@ fn parse_one<'a>(
         .into_iter()
         .map(|rec| {
             let cost = pricing
-                .resolve_at(&rec.model, rec.timestamp_ms)
+                .resolve_for(&rec.agent, &rec.model, rec.timestamp_ms)
                 .map_or(0.0, |p| calculate_cost_with(&rec, &p));
             (rec, cost)
         })
         .collect();
-    Some(Parsed {
+    Ok(Parsed {
         fm,
         full,
         records,
@@ -630,10 +820,11 @@ fn parse_one<'a>(
         tail_hash,
         state,
         coverage,
+        metadata_only,
     })
 }
 
-fn remember_codex_copy(
+fn remember_source_copy(
     tx: &rusqlite::Transaction,
     key: &str,
     path: &str,
@@ -654,10 +845,35 @@ fn remember_codex_copy(
     Ok(())
 }
 
-fn reconcile_codex(
+fn dsh_copy_conflict(
     tx: &rusqlite::Transaction,
     parsed: &Parsed<'_>,
-    unique_location: bool,
+) -> Result<Option<String>, String> {
+    let mut statement = tx.prepare_cached(
+        "SELECT EXISTS(
+           SELECT 1 FROM entries WHERE dedup_key=?1 AND file_path<>?2
+             AND (model<>?3 OR timestamp_ms<>?4 OR input_tokens<>?5 OR output_tokens<>?6
+                  OR cache_creation_5m<>?7 OR cache_creation_1h<>?8 OR cache_read_tokens<>?9)
+         )",
+    ).map_err(|error| error.to_string())?;
+    for (record, _) in &parsed.records {
+        let conflict: bool = statement.query_row(
+            params![record.dedup_key, parsed.fm.path, record.model, record.timestamp_ms,
+                record.input_tokens, record.output_tokens, record.cache_creation_5m,
+                record.cache_creation_1h, record.cache_read_tokens],
+            |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+        if conflict {
+            return Ok(Some(format!("{}: conflicting DSH session event in another source file", parsed.fm.path)));
+        }
+    }
+    Ok(None)
+}
+
+fn reconcile_source_copies(
+    tx: &rusqlite::Transaction,
+    parsed: &Parsed<'_>,
+    pattern: &str,
 ) -> rusqlite::Result<()> {
     let keys: HashSet<&str> = parsed
         .records
@@ -667,9 +883,9 @@ fn reconcile_codex(
     if parsed.full {
         tx.execute("DELETE FROM codex_copies WHERE path = ?", [&parsed.fm.path])?;
         let mut stmt = tx.prepare_cached(
-            "SELECT id, dedup_key FROM entries WHERE file_path = ? AND dedup_key GLOB 'codex:v2:*'",
+            "SELECT id, dedup_key FROM entries WHERE file_path = ?1 AND dedup_key GLOB ?2",
         )?;
-        let rows = stmt.query_map([&parsed.fm.path], |r| {
+        let rows = stmt.query_map(params![parsed.fm.path, pattern], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
         })?;
         let mut stale = Vec::new();
@@ -695,6 +911,15 @@ fn reconcile_codex(
             }
         }
     }
+    Ok(())
+}
+
+fn reconcile_codex(
+    tx: &rusqlite::Transaction,
+    parsed: &Parsed<'_>,
+    unique_location: bool,
+) -> rusqlite::Result<()> {
+    reconcile_source_copies(tx, parsed, "codex:v2:*")?;
     let has_legacy: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM entries WHERE dedup_key >= 'codex:-' AND dedup_key < 'codex::')",
         [], |r| r.get(0),
@@ -702,6 +927,11 @@ fn reconcile_codex(
     if !has_legacy {
         return Ok(());
     }
+    let keys: HashSet<&str> = parsed
+        .records
+        .iter()
+        .filter_map(|(record, _)| record.dedup_key.as_deref())
+        .collect();
     let mut legacy_candidates = HashMap::new();
     for key in keys {
         let Some(identity) = key.strip_prefix("codex:v2:") else {
@@ -816,13 +1046,15 @@ fn insert_record(
             rec.cache_read_tokens
         )
     });
+    crate::backup::reconnect_restored_key(tx, &dedup_key)?;
     let n = tx
         .execute(
             "INSERT INTO entries (
                dedup_key, file_path, agent, project, session_id, timestamp_ms, date_local,
                model, input_tokens, output_tokens, cache_creation_5m, cache_creation_1h,
-               cache_read_tokens, total_tokens, cost_usd, calculated_cost, request_count
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+               cache_read_tokens, total_tokens, cost_usd, calculated_cost, request_count, cache_usage_known,
+               cache_write_tier_known
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
              ON CONFLICT(dedup_key) DO UPDATE SET
                file_path = excluded.file_path,
                project = excluded.project,
@@ -831,12 +1063,17 @@ fn insert_record(
                cache_creation_5m = excluded.cache_creation_5m,
                cache_creation_1h = excluded.cache_creation_1h,
                cache_read_tokens = excluded.cache_read_tokens,
+               cache_usage_known = excluded.cache_usage_known,
+               cache_write_tier_known = excluded.cache_write_tier_known,
                total_tokens = excluded.total_tokens,
                request_count = excluded.request_count,
                cost_usd = excluded.cost_usd,
                calculated_cost = excluded.calculated_cost
              WHERE excluded.total_tokens > entries.total_tokens
-                OR (excluded.total_tokens = entries.total_tokens AND excluded.request_count > entries.request_count)",
+                OR (excluded.total_tokens = entries.total_tokens AND excluded.request_count > entries.request_count)
+                OR (excluded.total_tokens = entries.total_tokens AND excluded.request_count = entries.request_count
+                    AND (excluded.cache_usage_known > entries.cache_usage_known
+                         OR excluded.cache_write_tier_known > entries.cache_write_tier_known))",
             params![
                 dedup_key,
                 file_path,
@@ -854,7 +1091,9 @@ fn insert_record(
                 rec.total_tokens() as i64,
                 rec.cost_usd,
                 calculated,
-                rec.request_count as i64
+                rec.request_count as i64,
+                rec.cache_usage_known,
+                rec.cache_write_tier_known
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -869,7 +1108,7 @@ fn insert_record(
 /// Returns how many entries changed cost.
 pub fn reprice_if_needed(conn: &Mutex<Connection>, pricing: &PricingMap) -> Result<usize, String> {
     let fingerprint = pricing.fingerprint();
-    let rows: Vec<(i64, String, i64, TokenCounts, f64)> = {
+    let rows: Vec<(i64, String, String, i64, TokenCounts, f64)> = {
         let guard = lock(conn);
         let stored: Option<String> = guard
             .query_row(
@@ -884,7 +1123,7 @@ pub fn reprice_if_needed(conn: &Mutex<Connection>, pricing: &PricingMap) -> Resu
         }
         let mut stmt = guard
             .prepare(
-                "SELECT id, model, timestamp_ms, input_tokens, output_tokens, cache_creation_5m,
+                "SELECT id, agent, model, timestamp_ms, input_tokens, output_tokens, cache_creation_5m,
                         cache_creation_1h, cache_read_tokens, calculated_cost FROM entries",
             )
             .map_err(|e| e.to_string())?;
@@ -894,68 +1133,56 @@ pub fn reprice_if_needed(conn: &Mutex<Connection>, pricing: &PricingMap) -> Resu
                     r.get(0)?,
                     r.get(1)?,
                     r.get(2)?,
+                    r.get(3)?,
                     TokenCounts {
-                        input: r.get::<_, i64>(3)? as u64,
-                        output: r.get::<_, i64>(4)? as u64,
-                        cache_write_5m: r.get::<_, i64>(5)? as u64,
-                        cache_write_1h: r.get::<_, i64>(6)? as u64,
-                        cache_read: r.get::<_, i64>(7)? as u64,
+                        input: r.get::<_, i64>(4)? as u64,
+                        output: r.get::<_, i64>(5)? as u64,
+                        cache_write_5m: r.get::<_, i64>(6)? as u64,
+                        cache_write_1h: r.get::<_, i64>(7)? as u64,
+                        cache_read: r.get::<_, i64>(8)? as u64,
                     },
-                    r.get(8)?,
+                    r.get(9)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
-        rows.filter_map(Result::ok).collect()
+        rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?
     };
 
     // Compute without holding the lock.
     let updates: Vec<(i64, f64)> = rows
         .into_iter()
-        .filter_map(|(id, model, ts, tokens, old)| {
+        .filter_map(|(id, agent, model, ts, tokens, old)| {
             let new = pricing
-                .resolve_at(&model, ts)
+                .resolve_for(&agent, &model, ts)
                 .map_or(0.0, |p| calculate_cost(tokens, &p));
             ((new - old).abs() > 1e-12).then_some((id, new))
         })
         .collect();
 
-    for chunk in updates.chunks(5_000) {
-        let mut guard = lock(conn);
-        let tx = guard.transaction().map_err(|e| e.to_string())?;
-        {
-            let mut stmt = tx
-                .prepare_cached("UPDATE entries SET calculated_cost = ?2 WHERE id = ?1")
-                .map_err(|e| e.to_string())?;
-            for (id, cost) in chunk {
-                stmt.execute(params![id, cost]).map_err(|e| e.to_string())?;
-            }
+    let mut guard = lock(conn);
+    let tx = guard.transaction().map_err(|e| e.to_string())?;
+    {
+        let mut stmt = tx
+            .prepare_cached("UPDATE entries SET calculated_cost = ?2 WHERE id = ?1")
+            .map_err(|e| e.to_string())?;
+        for (id, cost) in &updates {
+            stmt.execute(params![id, cost]).map_err(|e| e.to_string())?;
         }
-        tx.commit().map_err(|e| e.to_string())?;
     }
-    lock(conn)
+    tx
         .execute(
             "INSERT INTO meta (key, value) VALUES ('pricing_fingerprint', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![fingerprint],
         )
         .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(updates.len())
 }
 
 /// Distinct models with usage but no known price (their cost reads $0).
 pub fn unpriced_models(conn: &Connection, pricing: &PricingMap) -> Result<Vec<String>, String> {
-    let mut stmt = conn
-        .prepare("SELECT DISTINCT model FROM entries WHERE total_tokens > 0 ORDER BY model")
-        .map_err(|e| e.to_string())?;
-    let models: Vec<String> = stmt
-        .query_map([], |r| r.get(0))
-        .map_err(|e| e.to_string())?
-        .filter_map(Result::ok)
-        .collect();
-    Ok(models
-        .into_iter()
-        .filter(|m| !pricing.is_priced(m))
-        .collect())
+    crate::pricing_rules::unpriced_for(conn, pricing, None, None, None)
 }
 
 #[cfg(test)]
@@ -1016,9 +1243,139 @@ mod tests {
             cache_creation_5m: 0,
             cache_creation_1h: 0,
             cache_read_tokens: 0,
+            cache_usage_known: true,
+            cache_write_tier_known: true,
             cost_usd: None,
             dedup_key: Some(key.into()),
         }
+    }
+
+    #[test]
+    fn version_five_reopens_with_history_and_scan_cursors() {
+        let dir = adapters::util::test_dir("v1-upgrade-baseline");
+        let database = dir.join("willow.db");
+        let log = dir.join("pruned.jsonl");
+        let mut conn = open(&database).unwrap();
+        let tx = conn.transaction().unwrap();
+        let mut cached = record("cached", "fixture-model", 100);
+        cached.output_tokens = 10;
+        cached.cache_creation_5m = 20;
+        cached.cache_creation_1h = 30;
+        cached.cache_read_tokens = 50;
+        cached.cost_usd = Some(0.0);
+        insert_record(&tx, log.to_str().unwrap(), &cached, 0.125).unwrap();
+        let mut fresh = record("fresh", "fixture-model", 300);
+        fresh.output_tokens = 40;
+        insert_record(&tx, log.to_str().unwrap(), &fresh, 0.25).unwrap();
+        tx.commit().unwrap();
+        conn.execute(
+            "INSERT INTO scanned_files VALUES (?1,'claude-code',123,456,400,789,'resume-state')",
+            [log.to_str().unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO meta VALUES ('pricing_fingerprint','baseline-price')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "ALTER TABLE entries DROP COLUMN cache_usage_known;
+             ALTER TABLE entries DROP COLUMN cache_write_tier_known; PRAGMA user_version = 5;",
+        )
+        .unwrap();
+        let modes = [
+            crate::cost::CostMode::Auto,
+            crate::cost::CostMode::Calculate,
+            crate::cost::CostMode::Display,
+        ];
+        let before: Vec<_> = modes
+            .iter()
+            .map(|mode| {
+                serde_json::to_value(
+                    crate::aggregate::overview(&conn, None, None, *mode).unwrap(),
+                )
+                .unwrap()
+            })
+            .collect();
+        assert_eq!(before[0]["totals"]["totalTokens"], 550);
+        assert_eq!(before[0]["totals"]["requests"], 2);
+        assert_eq!(before[0]["totals"]["sessions"], 1);
+        assert_eq!(before[0]["totals"]["cost"], 0.25);
+        assert_eq!(before[1]["totals"]["cost"], 0.375);
+        assert_eq!(before[2]["totals"]["cost"], 0.0);
+        drop(conn);
+        assert!(!log.exists());
+        for _ in 0..2 {
+            let conn = Mutex::new(open(&database).unwrap());
+            assert_eq!(
+                stamp(&conn, &log),
+                (123, 456, 400, Some(789), Some("resume-state".into()))
+            );
+            let guard = lock(&conn);
+            for (mode, expected) in modes.iter().zip(&before) {
+                let actual = crate::aggregate::overview(&guard, None, None, *mode).unwrap();
+                assert_eq!(serde_json::to_value(actual).unwrap(), *expected);
+            }
+            let fingerprint: String = guard
+                .query_row(
+                    "SELECT value FROM meta WHERE key='pricing_fingerprint'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(fingerprint, "baseline-price");
+            let known: i64 = guard
+                .query_row("SELECT SUM(cache_usage_known) FROM entries", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(known, 0);
+        }
+    }
+
+    #[test]
+    fn future_schema_is_rejected_before_database_changes() {
+        let dir = adapters::util::test_dir("future-schema");
+        let database = dir.join("willow.db");
+        let conn = Connection::open(&database).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE future_data(value TEXT);
+             INSERT INTO future_data VALUES ('preserve-me');
+             PRAGMA user_version = {};",
+            SCHEMA_VERSION + 1
+        ))
+        .unwrap();
+        drop(conn);
+        let before = std::fs::read(&database).unwrap();
+        assert!(open(&database).unwrap_err().contains("Unsupported"));
+        assert_eq!(std::fs::read(&database).unwrap(), before);
+    }
+
+    #[test]
+    fn failed_repricing_rolls_back_every_row_and_the_fingerprint() {
+        let dir = adapters::util::test_dir("atomic-reprice");
+        let conn = Mutex::new(open(&dir.join("willow.db")).unwrap());
+        lock(&conn).execute_batch(
+            "WITH RECURSIVE ids(id) AS (
+               SELECT 1 UNION ALL SELECT id + 1 FROM ids WHERE id < 5001
+             )
+             INSERT INTO entries (id, dedup_key, file_path, agent, project, session_id,
+               timestamp_ms, date_local, model, input_tokens, output_tokens,
+               cache_creation_5m, cache_creation_1h, cache_read_tokens, total_tokens, calculated_cost)
+             SELECT id, 'atomic:' || id, 'fixture.jsonl', 'codex', 'project', 'session',
+               1790000000000, '2026-09-22', 'gpt-5', 1000, 0, 0, 0, 0, 1000, 0 FROM ids;
+             INSERT INTO meta VALUES ('pricing_fingerprint','before');
+             CREATE TRIGGER reject_reprice BEFORE UPDATE ON entries WHEN OLD.id=5001
+             BEGIN SELECT RAISE(ABORT,'fixture failure'); END;",
+        ).unwrap();
+        assert!(reprice_if_needed(&conn, &PricingMap::load(None)).is_err());
+        let guard = lock(&conn);
+        let changed: i64 = guard.query_row(
+            "SELECT COUNT(*) FROM entries WHERE calculated_cost <> 0", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(changed, 0);
+        let fingerprint: String = guard.query_row(
+            "SELECT value FROM meta WHERE key='pricing_fingerprint'", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(fingerprint, "before");
     }
 
     fn scan_fixture(conn: &Mutex<Connection>, agent: &str, paths: &[&Path]) -> ScanStats {
@@ -1030,6 +1387,150 @@ mod tests {
             |_, _| {},
         )
         .unwrap()
+    }
+
+    #[test]
+    fn dsh_copies_preserve_events_and_reject_cross_file_conflicts() {
+        let dir = adapters::util::test_dir("dsh-copies");
+        let first = dir.join("session.v4.jsonl");
+        let copy = dir.join("session.jsonl");
+        let fixture = include_str!("../tests/fixtures/dsh/session.v4.jsonl");
+        std::fs::write(&first, fixture).unwrap();
+        std::fs::write(&copy, fixture).unwrap();
+        let conn = Mutex::new(open(&dir.join("willow.db")).unwrap());
+        scan_fixture(&conn, adapters::dsh::AGENT, &[&first, &copy]);
+        assert_eq!(stored_totals(&conn), (3, 269));
+        let shorter = fixture.lines().take(2).collect::<Vec<_>>().join("\n") + "\n";
+        std::fs::write(&first, shorter).unwrap();
+        scan_fixture(&conn, adapters::dsh::AGENT, &[&first, &copy]);
+        assert_eq!(stored_totals(&conn), (3, 269));
+        let previous_stamp = stamp(&conn, &copy);
+        let conflict = fixture.replace("\"inputTokens\":20", "\"inputTokens\":21");
+        std::fs::write(&copy, conflict).unwrap();
+        assert_eq!(scan_fixture(&conn, adapters::dsh::AGENT, &[&first, &copy]).files_parsed, 0);
+        assert_eq!(stored_totals(&conn), (3, 269));
+        assert_eq!(stamp(&conn, &copy), previous_stamp);
+        std::fs::write(&copy, fixture).unwrap();
+        std::fs::remove_file(&first).unwrap();
+        scan_fixture(&conn, adapters::dsh::AGENT, &[&copy]);
+        assert_eq!(stored_totals(&conn), (3, 269));
+        assert_eq!(scan_fixture(&conn, adapters::dsh::AGENT, &[&copy]).files_parsed, 0);
+    }
+
+    #[test]
+    fn v5_cache_metadata_backfill_preserves_cursor_history_and_retries() {
+        let dir = adapters::util::test_dir("cache-metadata-backfill");
+        let database = dir.join("willow.db");
+        let log = dir.join("session.jsonl");
+        std::fs::write(&log, concat!(
+            "{\"sessionId\":\"sample\",\"timestamp\":\"2026-09-20T10:00:00Z\",",
+            "\"requestId\":\"r1\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-5\",",
+            "\"usage\":{\"input_tokens\":60,\"output_tokens\":10,",
+            "\"cache_read_input_tokens\":40,\"cache_creation_input_tokens\":0}}}\n"
+        )).unwrap();
+        let conn = Mutex::new(open(&database).unwrap());
+        scan_fixture(&conn, "claude-code", &[&log]);
+        let original_stamp = stamp(&conn, &log);
+        let expected = stored_totals(&conn);
+        {
+            let mut guard = lock(&conn);
+            let tx = guard.transaction().unwrap();
+            let mut historic = record("pruned-history", "fixture-model", 15);
+            historic.cache_usage_known = false;
+            insert_record(&tx, "removed.jsonl", &historic, 0.0).unwrap();
+            tx.commit().unwrap();
+            guard.execute_batch(
+                "ALTER TABLE entries DROP COLUMN cache_usage_known;
+                 ALTER TABLE entries DROP COLUMN cache_write_tier_known; PRAGMA user_version=5;",
+            ).unwrap();
+        }
+        drop(conn);
+        let conn = Mutex::new(open(&database).unwrap());
+        assert_eq!(stamp(&conn, &log), original_stamp);
+        let stats = scan_fixture(&conn, "claude-code", &[&log]);
+        assert_eq!(stats.files_parsed, 1);
+        assert_eq!(stamp(&conn, &log), original_stamp);
+        let guard = lock(&conn);
+        let values: Vec<(String, i64)> = {
+            let mut statement = guard.prepare(
+                "SELECT dedup_key,cache_usage_known FROM entries ORDER BY dedup_key",
+            ).unwrap();
+            statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap().collect::<rusqlite::Result<_>>().unwrap()
+        };
+        assert_eq!(values, vec![("m1:r1".into(), 1), ("pruned-history".into(), 0)]);
+        drop(guard);
+        assert_eq!(stored_totals(&conn), (expected.0 + 1, expected.1 + 15));
+        assert_eq!(scan_fixture(&conn, "claude-code", &[&log]).files_parsed, 0);
+    }
+
+    #[test]
+    fn source_diagnostics_preserve_history_and_cursor_after_parse_failure() {
+        let dir = adapters::util::test_dir("source-diagnostics");
+        let file = dir.join("session.fixture.jsonl");
+        let fixture = include_str!("../tests/fixtures/dsh/session.v4.jsonl");
+        std::fs::write(&file, fixture).unwrap();
+        let db = Mutex::new(open(&dir.join("willow.db")).unwrap());
+        let adapter = adapters::by_agent(adapters::dsh::AGENT).unwrap();
+        let scan = || scan_sources_inner(
+            &db,
+            &PricingMap::load(None),
+            [(adapter, file.clone())],
+            |_, _| {},
+            true,
+            Some(HashMap::new()),
+        ).unwrap();
+        assert_eq!(scan().files_parsed, 1);
+        let totals = stored_totals(&db);
+        let previous = stamp(&db, &file);
+        std::fs::write(&file, format!("{}\n", fixture.replace("\"version\":4", "\"version\":3"))).unwrap();
+        assert_eq!(scan().files_parsed, 0);
+        assert_eq!(stored_totals(&db), totals);
+        assert_eq!(stamp(&db, &file), previous);
+        let (success, reason): (Option<i64>, Option<String>) = lock(&db).query_row(
+            "SELECT last_success_ms,reason FROM source_diagnostics WHERE agent=?1",
+            [adapters::dsh::AGENT], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert!(success.is_some());
+        assert!(reason.unwrap().contains("unsupported DSH"));
+        std::fs::write(&file, format!("{fixture}\n\n")).unwrap();
+        scan();
+        assert_eq!(stored_totals(&db), totals);
+    }
+
+    #[test]
+    fn custom_source_overlap_removal_and_readdition_preserve_records() {
+        static SOURCE: &[AdapterDef] = &[AdapterDef {
+            agent: adapters::dsh::AGENT,
+            data_dirs: Vec::new,
+            collect_files: Vec::new,
+            parse_file: adapters::dsh::parse_file,
+            parse_append: None,
+        }];
+        let dir = adapters::util::test_dir("source-overlap");
+        let child = dir.join("logs");
+        std::fs::create_dir_all(&child).unwrap();
+        let file = child.join("session.fixture.jsonl");
+        std::fs::write(&file, include_str!("../tests/fixtures/dsh/session.v4.jsonl")).unwrap();
+        let db = Mutex::new(open(&dir.join("willow.db")).unwrap());
+        let pricing = PricingMap::load(None);
+        let mut dirs = std::collections::BTreeMap::new();
+        dirs.insert(adapters::dsh::AGENT.to_string(), vec![dir.clone(), child.clone()]);
+        let scan = |dirs: &std::collections::BTreeMap<String, Vec<PathBuf>>| {
+            scan_with_adapters(&db, &pricing, dirs, SOURCE, |_, _| {}).unwrap()
+        };
+        assert_eq!(scan(&dirs).files_total, 1);
+        let totals = stored_totals(&db);
+        let canonical_file = std::fs::canonicalize(&file).unwrap();
+        let previous = stamp(&db, &canonical_file);
+        assert_eq!(scan(&dirs).files_parsed, 0);
+        dirs.clear();
+        scan(&dirs);
+        assert_eq!(stored_totals(&db), totals);
+        assert_eq!(stamp(&db, &canonical_file), previous);
+        dirs.insert(adapters::dsh::AGENT.to_string(), vec![child]);
+        assert_eq!(scan(&dirs).files_parsed, 0);
+        assert_eq!(stored_totals(&db), totals);
     }
 
     fn stored_totals(conn: &Mutex<Connection>) -> (i64, i64) {
@@ -1475,7 +1976,9 @@ mod tests {
                    file_path TEXT, agent TEXT, project TEXT, session_id TEXT, timestamp_ms INTEGER,
                    date_local TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER,
                    cache_creation_5m INTEGER, cache_creation_1h INTEGER, cache_read_tokens INTEGER,
-                   total_tokens INTEGER, cost_usd REAL, calculated_cost REAL NOT NULL, request_count INTEGER NOT NULL DEFAULT 1);
+                   total_tokens INTEGER, cost_usd REAL, calculated_cost REAL NOT NULL,
+                   request_count INTEGER NOT NULL DEFAULT 1, cache_usage_known INTEGER NOT NULL DEFAULT 0,
+                   cache_write_tier_known INTEGER NOT NULL DEFAULT 0);
                  CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
             )
             .unwrap();

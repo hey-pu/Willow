@@ -1,6 +1,6 @@
 [package]
 name = "willow"
-version = "1.0.0"
+version = "2.0.0"
 description = "Willow - AI Usage Dashboard"
 authors = ["Willow contributors"]
 edition = "2021"
@@ -15,6 +15,8 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
 tauri-plugin-positioner = { version = "2", features = ["tray-icon"] }
 tauri-plugin-autostart = "2"
 notify = "6"
@@ -26,10 +28,15 @@ dirs = "5"
 ureq = { version = "2", features = ["json"] }
 thiserror = "1"
 semver = "1"
+tempfile = "3"
+sha2 = "0.10"
+zip = { version = "9.4", default-features = false }
+zstd = "0.13"
 tokio = { version = "1", features = ["time"] }
 tauri-plugin-updater = "2.14.1"
 
 [target.'cfg(windows)'.dependencies]
+notify-rust = "4.18"
 winreg = "0.55"
 windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 rusty-leveldb = "4"

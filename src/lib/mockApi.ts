@@ -5,13 +5,21 @@
 
 import type {
   Block,
+  Budget,
+  BudgetNotice,
   CostMode,
   DailyRow,
   ModelRow,
+  ModelSourceRow,
+  ModelMapping,
   Overview,
+  PriceRule,
   PricingStatus,
   ProjectRow,
   QueryParams,
+  ReportRequest,
+  ReportRow,
+  UsageReport,
   ScanStats,
   SessionCursor,
   SessionRow,
@@ -19,9 +27,17 @@ import type {
   SessionsPageQuery,
   SourceInfo,
 } from "./api";
+import { createLiveTokenSample } from "./liveTokenRate";
+import { isPrimaryMetric, rankProjects } from "./primaryMetricValue";
 import { blockLookbackSinceMs, pickActiveBlock } from "./blocks";
 import { startOfDay, startOfToday } from "./dates";
 import { agentLabel } from "./format";
+import { subscriptionMockRows } from "./subscriptionMockPricing";
+import {
+  MODEL_DISPLAY_NAMES_STORAGE_KEY,
+  normalizeModelDisplayName,
+  type ModelDisplayNames,
+} from "./modelDisplayNames";
 
 /** Small LCG; stable across reloads for a given seed. */
 function makeRng(seed: number) {
@@ -198,35 +214,120 @@ function hourly(): DailyRow[] {
   return rows;
 }
 
+function savedModelDisplayNames(): ModelDisplayNames {
+  try {
+    const encoded = localStorage.getItem(MODEL_DISPLAY_NAMES_STORAGE_KEY);
+    const decoded: unknown = encoded ? JSON.parse(encoded) : {};
+    return decoded && typeof decoded === "object" && !Array.isArray(decoded)
+      ? decoded as ModelDisplayNames
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function emptyModelSource(agent: string, rawModelId: string, displayName: string | null): ModelSourceRow {
+  return {
+    agent,
+    rawModelId,
+    displayName,
+    cost: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheCreationTokens: 0,
+    cacheReadTokens: 0,
+    totalTokens: 0,
+    requests: 0,
+    priced: !UNPRICED.has(rawModelId),
+    cacheReadRatio: null,
+    cacheNetSavings: null,
+  };
+}
+
+function emptyModelRow(rawModelId: string): ModelRow {
+  return {
+    model: rawModelId,
+    displayName: null,
+    sources: [],
+    cost: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheCreationTokens: 0,
+    cacheReadTokens: 0,
+    totalTokens: 0,
+    requests: 0,
+    priced: !UNPRICED.has(rawModelId),
+    cacheReadRatio: null,
+    cacheNetSavings: null,
+  };
+}
+
 function models(rows: DailyRow[]): ModelRow[] {
-  const acc = new Map<string, ModelRow>();
-  for (const r of rows) {
-    for (const [model, share] of AGENT_MODELS[r.agent] ?? []) {
-      const priced = !UNPRICED.has(model);
-      const m =
-        acc.get(model) ??
-        ({
-          model,
-          cost: 0,
-          inputTokens: 0,
-          outputTokens: 0,
-          cacheCreationTokens: 0,
-          cacheReadTokens: 0,
-          totalTokens: 0,
-          requests: 0,
-          priced,
-        } satisfies ModelRow);
-      if (priced) m.cost += r.cost * share;
-      m.inputTokens += Math.round(r.inputTokens * share);
-      m.outputTokens += Math.round(r.outputTokens * share);
-      m.cacheCreationTokens += Math.round(r.cacheCreationTokens * share);
-      m.cacheReadTokens += Math.round(r.cacheReadTokens * share);
-      m.totalTokens += Math.round(r.totalTokens * share);
-      m.requests += Math.round(r.requests * share);
-      acc.set(model, m);
+  if (rows.length === 0) return [];
+  const summaries = new Map<string, ModelRow>();
+  const sourceRows = new Map<string, ModelSourceRow>();
+  const displayNames = savedModelDisplayNames();
+  for (const dailyRow of rows) {
+    for (const [rawModelId, share] of AGENT_MODELS[dailyRow.agent] ?? []) {
+      const priced = !UNPRICED.has(rawModelId);
+      const summary = summaries.get(rawModelId) ?? emptyModelRow(rawModelId);
+      const identity = JSON.stringify([dailyRow.agent, rawModelId]);
+      const source = sourceRows.get(identity) ?? emptyModelSource(
+        dailyRow.agent,
+        rawModelId,
+        displayNames[dailyRow.agent]?.[rawModelId] ?? null,
+      );
+      const cost = priced ? dailyRow.cost * share : 0;
+      const inputTokens = Math.round(dailyRow.inputTokens * share);
+      const outputTokens = Math.round(dailyRow.outputTokens * share);
+      const cacheCreationTokens = Math.round(dailyRow.cacheCreationTokens * share);
+      const cacheReadTokens = Math.round(dailyRow.cacheReadTokens * share);
+      const totalTokens = Math.round(dailyRow.totalTokens * share);
+      const requests = Math.round(dailyRow.requests * share);
+      summary.cost += cost;
+      summary.inputTokens += inputTokens;
+      summary.outputTokens += outputTokens;
+      summary.cacheCreationTokens += cacheCreationTokens;
+      summary.cacheReadTokens += cacheReadTokens;
+      summary.totalTokens += totalTokens;
+      summary.requests += requests;
+      source.cost += cost;
+      source.inputTokens += inputTokens;
+      source.outputTokens += outputTokens;
+      source.cacheCreationTokens += cacheCreationTokens;
+      source.cacheReadTokens += cacheReadTokens;
+      source.totalTokens += totalTokens;
+      source.requests += requests;
+      sourceRows.set(identity, source);
+      summaries.set(rawModelId, summary);
     }
   }
-  return [...acc.values()].sort((a, b) => b.cost - a.cost);
+  const qoderIdentities = [
+    ["qoder", "gpt-5.2-codex"],
+    ["qoder", "qoder-demo-model"],
+  ];
+  for (const [agent, rawModelId] of qoderIdentities) {
+    const summary = summaries.get(rawModelId) ?? emptyModelRow(rawModelId);
+    const identity = JSON.stringify([agent, rawModelId]);
+    const source = emptyModelSource(
+      agent,
+      rawModelId,
+      displayNames[agent]?.[rawModelId] ?? null,
+    );
+    sourceRows.set(identity, source);
+    summaries.set(rawModelId, summary);
+  }
+  for (const [rawModelId, summary] of summaries) {
+    summary.sources = [...sourceRows.values()]
+      .filter((source) => source.rawModelId === rawModelId)
+      .sort((left, right) => compareText(left.agent, right.agent));
+    const sourceNames = summary.sources.map((source) => source.displayName);
+    const firstName = sourceNames[0];
+    summary.displayName = firstName && sourceNames.every((name) => name === firstName)
+      ? firstName
+      : null;
+  }
+  return [...summaries.values()].sort((left, right) => right.cost - left.cost);
 }
 
 interface MockSession {
@@ -241,7 +342,19 @@ function sessionFixtures(now = new Date()): MockSession[] {
   const usage = (timestamp: number, model: string, cost: number) => {
     const { date: _date, agent: _agent, ...counts } = fill(emptyRow("", ""), cost, rnd);
     const priced = !UNPRICED.has(model);
-    return { timestamp, row: { ...counts, model, priced, cost: priced ? cost : 0 } };
+    return {
+      timestamp,
+      row: {
+        ...counts,
+        model,
+        displayName: null,
+        sources: [],
+        priced,
+        cost: priced ? cost : 0,
+        cacheReadRatio: null,
+        cacheNetSavings: null,
+      },
+    };
   };
   const today = startOfToday(now);
   const rows: MockSession[] = [
@@ -348,6 +461,174 @@ function sessionsPage(params: SessionsPageQuery = {}): SessionsPageData {
   };
 }
 
+function mockReport(request: ReportRequest): UsageReport {
+  const query = request.query;
+  const filteredRows = filtered({ ...query }).filter((row) => !query.agent || row.agent === query.agent);
+  const displayNames = savedModelDisplayNames();
+  const base = (): ReportRow => ({
+    period: null, model: null, agent: null, project: null, sessionId: null,
+    firstTs: 0, lastTs: 0, inputTokens: 0, outputTokens: 0,
+    cacheCreation5m: 0, cacheCreation1h: 0, cacheReadTokens: 0,
+    totalTokens: 0, requests: 0, sessions: 0, costUsd: 0, priced: true,
+    models: [], modelMappings: [], cacheReadRatio: null, cacheNetSavings: null,
+  });
+  let rows: ReportRow[];
+  if (request.kind === "projects" || query.project != null || query.sessionId != null) {
+    const groups = new Map<string, { row: ReportRow; sessions: Set<string> }>();
+    const unpricedModels = new Set<string>();
+    const search = query.search?.trim().toLowerCase() ?? "";
+    for (const session of sessionFixtures()) {
+      if (query.agent != null && session.agent !== query.agent) continue;
+      if (query.project != null && session.project !== query.project) continue;
+      if (query.projects != null && !query.projects.includes(session.project)) continue;
+      if (query.sessionId != null && session.sessionId !== query.sessionId) continue;
+      const usage = rangedSessionUsage(session, query);
+      if (!usage.length || (search && ![session.project, session.sessionId, ...usage.map(({ row }) => row.model)]
+        .some((value) => value.toLowerCase().includes(search)))) continue;
+      for (const { timestamp, row } of usage) {
+        const day = fmtDate(timestamp);
+        let period = day;
+        if (request.granularity === "hour") period = `${day} ${String(new Date(timestamp).getHours()).padStart(2, "0")}:00`;
+        if (request.granularity === "month") period = day.slice(0, 7);
+        if (request.granularity === "week") {
+          const date = new Date(timestamp);
+          date.setDate(date.getDate() - (date.getDay() + 6) % 7);
+          period = fmtDate(date.getTime());
+        }
+        const identity = JSON.stringify([session.agent, session.sessionId]);
+        const key = request.kind === "projects" ? session.project
+          : request.kind === "sessions" ? identity
+          : request.kind === "models" ? row.model : period;
+        const group = groups.get(key) ?? { row: base(), sessions: new Set<string>() };
+        if (request.kind === "projects") group.row.project = session.project;
+        if (request.kind === "sessions") {
+          group.row.project = session.project;
+          group.row.agent = session.agent;
+          group.row.sessionId = session.sessionId;
+        }
+        if (request.kind === "models") group.row.model = row.model;
+        if (request.kind === "trends") group.row.period = period;
+        group.sessions.add(identity);
+        group.row.firstTs = group.row.firstTs ? Math.min(group.row.firstTs, timestamp) : timestamp;
+        group.row.lastTs = Math.max(group.row.lastTs, timestamp);
+        group.row.inputTokens += row.inputTokens;
+        group.row.outputTokens += row.outputTokens;
+        group.row.cacheCreation5m += row.cacheCreationTokens;
+        group.row.cacheReadTokens += row.cacheReadTokens;
+        group.row.totalTokens += row.totalTokens;
+        group.row.requests += row.requests;
+        group.row.costUsd += sessionUsageCost(row, query.costMode ?? costMode);
+        group.row.priced &&= row.priced;
+        if (!row.priced && row.totalTokens > 0) unpricedModels.add(row.model);
+        if (!group.row.models.includes(row.model)) group.row.models.push(row.model);
+        if (!group.row.modelMappings.some((mapping) =>
+          mapping.agent === session.agent && mapping.rawModelId === row.model)) {
+          group.row.modelMappings.push({
+            agent: session.agent,
+            rawModelId: row.model,
+            displayName: displayNames[session.agent]?.[row.model] ?? null,
+          });
+        }
+        groups.set(key, group);
+      }
+    }
+    rows = [...groups.values()].map(({ row, sessions }) => ({ ...row, sessions: sessions.size }));
+    if (request.kind === "sessions") rows.sort((left, right) => right.lastTs - left.lastTs);
+    return { schemaVersion: 1, generatedAtMs: Date.now(), request, unpricedModels: [...unpricedModels].sort(), rows };
+  } else if (request.kind === "models") {
+    rows = models(filteredRows).map((row) => ({
+      ...base(),
+      model: row.model,
+      inputTokens: row.inputTokens,
+      outputTokens: row.outputTokens,
+      cacheCreation5m: row.cacheCreationTokens,
+      cacheReadTokens: row.cacheReadTokens,
+      totalTokens: row.totalTokens,
+      requests: row.requests,
+      costUsd: row.cost,
+      priced: row.priced,
+      modelMappings: row.sources.map((source): ModelMapping => ({
+        agent: source.agent,
+        rawModelId: source.rawModelId,
+        displayName: source.displayName,
+      })),
+    }));
+  } else if (request.kind === "sessions") {
+    const unpricedModels = new Set<string>();
+    const search = query.search?.trim().toLowerCase() ?? "";
+    rows = sessions(query).filter((row) =>
+      (!query.agent || row.agent === query.agent)
+      && (!query.project || row.project === query.project)
+      && (!query.sessionId || row.sessionId === query.sessionId)
+      && (!search || [row.project, row.sessionId, row.models].some((value) => value.toLowerCase().includes(search))),
+    ).map((row) => {
+      const session = sessionFixtures().find((item) => item.agent === row.agent && item.sessionId === row.sessionId);
+      const usage = session ? rangedSessionUsage(session, query) : [];
+      for (const { row } of usage) {
+        if (!row.priced && row.totalTokens > 0) unpricedModels.add(row.model);
+      }
+      return {
+        ...base(), agent: row.agent, sessionId: row.sessionId, project: row.project,
+        firstTs: row.firstTs, lastTs: row.lastTs, totalTokens: row.totalTokens,
+        inputTokens: usage.reduce((sum, item) => sum + item.row.inputTokens, 0),
+        outputTokens: usage.reduce((sum, item) => sum + item.row.outputTokens, 0),
+        cacheCreation5m: usage.reduce((sum, item) => sum + item.row.cacheCreationTokens, 0),
+        cacheReadTokens: usage.reduce((sum, item) => sum + item.row.cacheReadTokens, 0),
+        requests: row.requests, costUsd: row.cost, models: row.models.split(",").filter(Boolean),
+        modelMappings: usage.map(({ row: usageRow }) => ({
+          agent: session?.agent ?? row.agent,
+          rawModelId: usageRow.model,
+          displayName: displayNames[session?.agent ?? row.agent]?.[usageRow.model] ?? null,
+        })),
+        priced: usage.every((item) => item.row.priced),
+      };
+    });
+    return { schemaVersion: 1, generatedAtMs: Date.now(), request, unpricedModels: [...unpricedModels].sort(), rows };
+  } else {
+    const groups = new Map<string, ReportRow>();
+    const source = request.granularity === "hour" ? hourly().filter((row) => !query.agent || row.agent === query.agent) : filteredRows;
+    for (const row of source) {
+      let period = row.date;
+      if (request.granularity === "month") period = period.slice(0, 7);
+      if (request.granularity === "week") {
+        const date = new Date(`${period}T00:00:00`);
+        date.setDate(date.getDate() - (date.getDay() + 6) % 7);
+        period = fmtDate(date.getTime());
+      }
+      const group = groups.get(period) ?? { ...base(), period };
+      group.inputTokens += row.inputTokens;
+      group.outputTokens += row.outputTokens;
+      group.cacheCreation5m += row.cacheCreationTokens;
+      group.cacheReadTokens += row.cacheReadTokens;
+      group.totalTokens += row.totalTokens;
+      group.requests += row.requests;
+      group.costUsd += row.cost;
+      groups.set(period, group);
+    }
+    rows = [...groups.values()];
+  }
+  return { schemaVersion: 1, generatedAtMs: Date.now(), request, unpricedModels: [...UNPRICED], rows };
+}
+
+function renderMockReport(request: ReportRequest, format: string): string {
+  const report = mockReport(request);
+  if (format === "json") return JSON.stringify(report, null, 2);
+  const keys = ["period", "model", "agent", "project", "sessionId", "firstTs", "lastTs",
+    "inputTokens", "outputTokens", "cacheCreation5m", "cacheCreation1h", "cacheReadTokens",
+    "totalTokens", "requests", "sessions", "costUsd", "priced", "cacheReadRatioPercent",
+    "cacheReadRatioStatus", "cacheNetSavingsUsd", "cacheNetSavingsStatus", "models", "modelMappings"];
+  const csv = (value: unknown) => `"${String(value ?? "").replace(/"/g, '""')}"`;
+  return "\ufeff" + [keys.join(","), ...report.rows.map((row) => [
+    row.period, row.model, row.agent, row.project, row.sessionId, row.firstTs, row.lastTs,
+    row.inputTokens, row.outputTokens, row.cacheCreation5m, row.cacheCreation1h, row.cacheReadTokens,
+    row.totalTokens, row.requests, row.sessions, row.costUsd, row.priced,
+    row.cacheReadRatio == null ? "" : row.cacheReadRatio * 100,
+    row.cacheReadRatio == null ? "unknown" : "known", row.cacheNetSavings,
+    row.cacheNetSavings == null ? "unknown" : "known", row.models.join(","),
+    JSON.stringify(row.modelMappings),
+  ].map(csv).join(","))].join("\r\n");
+}
+
 function sessionModels(params: QueryParams & { agent?: string; sessionId?: string } = {}): ModelRow[] {
   const session = sessionFixtures().find(({ agent, sessionId }) =>
     agent === params.agent && sessionId === params.sessionId,
@@ -367,7 +648,12 @@ function sessionModels(params: QueryParams & { agent?: string; sessionId?: strin
       current.totalTokens += row.totalTokens;
       current.requests += row.requests;
     } else {
-      models.set(row.model, { ...row, cost });
+      models.set(row.model, {
+        ...row,
+        cost,
+        displayName: savedModelDisplayNames()[params.agent ?? ""]?.[row.model] ?? null,
+        sources: [],
+      });
     }
   }
   return [...models.values()].sort((a, b) => b.cost - a.cost);
@@ -486,6 +772,37 @@ function blocks(args?: Record<string, unknown>): Block[] {
 }
 
 let costMode: CostMode = "auto";
+let mockPriceRules: PriceRule[] = [];
+let mockBudgets: Budget[] = [];
+let mockBudgetNotices: BudgetNotice[] = [];
+const mockBudgetRevisions = new Map<string, number>();
+function mockBudgetUsage() {
+  const today = new Date();
+  const dayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+  const monthStart = new Date(today.getFullYear(), today.getMonth(), 1);
+  return mockBudgets.filter((budget) => budget.enabled).map((budget) => {
+    const periodStart = fmtDate((budget.period === "day" ? dayStart : monthStart).getTime());
+    const rows = DAILY.filter((row) => row.date >= periodStart && row.date <= fmtDate(today.getTime())
+      && (budget.agent === null || budget.agent === row.agent));
+    const value = rows.reduce((sum, row) => sum + (budget.metric === "usd" ? row.cost : row.totalTokens), 0);
+    const threshold = value >= budget.limit ? 100 : value >= budget.limit * 0.8 ? 80 : 0;
+    const ruleRevision = mockBudgetRevisions.get(budget.id) ?? 0;
+    if (budget.enabled && threshold > 0 && !mockBudgetNotices.some((notice) =>
+      notice.budgetId === budget.id && notice.ruleRevision === ruleRevision && notice.period === budget.period && notice.periodStart === periodStart && notice.threshold >= threshold)) {
+      mockBudgetNotices.push({
+        budgetId: budget.id, ruleRevision, agent: budget.agent, metric: budget.metric, period: budget.period,
+        periodStart, threshold, value, limit: budget.limit, createdAtMs: today.getTime(), read: false,
+        unpricedRecords: 0, notificationError: null,
+      });
+    }
+    return {
+      budgetId: budget.id, value,
+      pricedRequests: budget.metric === "usd" ? rows.reduce((sum, row) => sum + row.requests, 0) : 0,
+      unknownRequests: 0,
+      unpricedRecords: 0,
+    };
+  });
+}
 let pricing: PricingStatus = {
   source: "snapshot",
   snapshotDate: "2026-09-28",
@@ -504,6 +821,7 @@ function sources(): SourceInfo[] {
     ["kimi", [`${home}.kimi/sessions`], 36],
   ];
   const inactive = [
+    "deepseek-harness",
     "gemini",
     "copilot",
     "qwen",
@@ -521,24 +839,37 @@ function sources(): SourceInfo[] {
     ...active.map(([agent, dirs, fileCount]) => ({
       agent,
       label: agentLabel(agent),
-      dirs,
+      dirs: [...dirs, ...(mockSourceDirs[agent] ?? [])],
       fileCount,
       detected: true,
       hasUsage: fileCount > 0,
       variants: [],
+      customDirs: mockSourceDirs[agent] ?? [],
+      capability: "read" as const,
+      lastScanMs: Date.now(),
+      lastSuccessMs: fileCount ? Date.now() : null,
+      recordCount: fileCount,
+      reason: null,
     })),
     ...inactive.map((agent) => ({
       agent,
       label: agentLabel(agent),
-      dirs: [`${home}.${agent}`],
+      dirs: [...(mockSourceDirs[agent] ?? [])],
       fileCount: 0,
-      detected: false,
+      detected: (mockSourceDirs[agent]?.length ?? 0) > 0,
       hasUsage: false,
       variants: [],
+      customDirs: mockSourceDirs[agent] ?? [],
+      capability: "read" as const,
+      lastScanMs: Date.now(),
+      lastSuccessMs: null,
+      recordCount: 0,
+      reason: null,
     })),
   ];
 }
 
+const mockSourceDirs: Record<string, string[]> = {};
 let trayMode = "cost";
 let notchEnabled = true;
 let qoderCnRecording = false;
@@ -550,6 +881,45 @@ export async function mockInvoke<T>(
   // Brief delay so loading states are visible and realistic in preview.
   await new Promise((r) => setTimeout(r, 90));
   switch (cmd) {
+    case "get_backup_status":
+      return { collectionReady: true, canRestore: false, restoredPendingCollection: false, recoveryPending: false } as T;
+    case "get_restored_backup_preferences":
+      return null as T;
+    case "acknowledge_restored_backup_preferences":
+      return undefined as T;
+    case "confirm_start_collection":
+      return { filesTotal: 507, filesParsed: 0, filesRemoved: 0, entriesInserted: 0, durationMs: 0 } satisfies ScanStats as T;
+    case "create_usage_backup":
+    case "preview_usage_backup":
+      throw new Error("Backup files are available in the Willow desktop app.");
+    case "restore_usage_backup":
+      throw new Error("Restore requires an empty database. Browser preview contains demonstration usage.");
+    case "get_usage_report":
+      return mockReport(args?.request as ReportRequest) as T;
+    case "render_usage_report":
+      return renderMockReport(args?.request as ReportRequest, String(args?.format)) as T;
+    case "get_subscription_state": {
+      const raw = localStorage.getItem("tokbar-subscriptions-v2");
+      const state = raw ? JSON.parse(raw) : null;
+      if (state && state.schemaVersion !== 2) throw new Error("Unsupported subscription schema");
+      return state as T;
+    }
+    case "save_subscription_state": {
+      const raw = localStorage.getItem("tokbar-subscriptions-v2");
+      const current = raw ? JSON.parse(raw) : null;
+      if ((current?.revision ?? null) !== args?.expectedRevision) {
+        throw new Error("Subscription state changed in another window");
+      }
+      const next = { schemaVersion: 2, revision: (current?.revision ?? 0) + 1, plans: args?.plans };
+      localStorage.setItem("tokbar-subscriptions-v2", JSON.stringify(next));
+      return next as T;
+    }
+    case "get_primary_metric":
+      return (localStorage.getItem("tokbar-primary-metric") === "cost" ? "cost" : "tokens") as T;
+    case "set_primary_metric":
+      if (!isPrimaryMetric(args?.metric)) throw new Error("Invalid primary metric");
+      localStorage.setItem("tokbar-primary-metric", args.metric);
+      return undefined as T;
     case "get_token_unit":
       return (localStorage.getItem("tokbar-token-unit") === "international" ? "international" : "chinese") as T;
     case "set_token_unit":
@@ -564,28 +934,77 @@ export async function mockInvoke<T>(
         entriesInserted: 42,
         durationMs: 187,
       } satisfies ScanStats as T;
-    case "get_overview":
-      return overview(filtered(args)) as T;
+    case "get_live_token_rate":
+      return createLiveTokenSample([], Date.now()) as T;
+    case "get_overview": {
+      const rows = filtered(args);
+      const mode = args?.costMode;
+      if (args?.subscriptionRoi === true && (mode === "auto" || mode === "calculate" || mode === "display")) {
+        return overview(subscriptionMockRows(rows, mode)) as T;
+      }
+      return overview(rows) as T;
+    }
     case "get_daily":
       return filtered(args) as T;
     case "get_hourly":
       return hourly() as T;
     case "get_models":
       return models(filtered(args)) as T;
+    case "set_model_display_name": {
+      const agent = String(args?.agent ?? "");
+      const rawModelId = String(args?.rawModelId ?? "");
+      const available = models(DAILY).some((model) =>
+        model.sources.some((source) =>
+          source.agent === agent && source.rawModelId === rawModelId,
+        ),
+      );
+      if (!available) throw new Error("This source model is no longer available. Refresh the model list.");
+      const normalized = normalizeModelDisplayName(String(args?.displayName ?? ""));
+      const nextNames = structuredClone(savedModelDisplayNames());
+      const sourceNames = nextNames[agent] ?? {};
+      if (normalized) {
+        sourceNames[rawModelId] = normalized;
+        nextNames[agent] = sourceNames;
+      } else {
+        delete sourceNames[rawModelId];
+        if (Object.keys(sourceNames).length === 0) delete nextNames[agent];
+      }
+      localStorage.setItem(MODEL_DISPLAY_NAMES_STORAGE_KEY, JSON.stringify(nextNames));
+      return normalized as T;
+    }
     case "get_sessions": {
       const params = args as (QueryParams & { limit?: number }) | undefined;
       return sessions(params).slice(0, params?.limit ?? 200) as T;
     }
     case "get_sessions_page":
       return sessionsPage(args as SessionsPageQuery | undefined) as T;
-    case "get_projects":
-      return projects(filtered(args)) as T;
+    case "get_projects": {
+      const metric = args?.sortBy ?? "cost";
+      if (!isPrimaryMetric(metric)) throw new Error("Invalid project sort metric");
+      return rankProjects(projects(filtered(args)), metric, Number(args?.limit ?? 20)) as T;
+    }
     case "get_blocks":
       return blocks(args) as T;
     case "get_active_block":
       return pickActiveBlock(blocks({ ...args, sinceMs: blockLookbackSinceMs() })) as T;
     case "get_sources":
       return sources() as T;
+    case "choose_source_dir":
+      return (window.prompt("Directory path") || null) as T;
+    case "validate_source_dir":
+      if (!String(args?.path ?? "").trim()) throw new Error("Choose a directory");
+      return 0 as T;
+    case "add_source_dir": {
+      const agent = String(args?.agent ?? "");
+      const path = String(args?.path ?? "");
+      mockSourceDirs[agent] = [...new Set([...(mockSourceDirs[agent] ?? []), path])];
+      return undefined as T;
+    }
+    case "remove_source_dir": {
+      const agent = String(args?.agent ?? "");
+      mockSourceDirs[agent] = (mockSourceDirs[agent] ?? []).filter((path) => path !== args?.path);
+      return undefined as T;
+    }
     case "get_qoder_cn_recording":
       return qoderCnRecording as T;
     case "set_qoder_cn_recording":
@@ -627,6 +1046,31 @@ export async function mockInvoke<T>(
     }
     case "get_pricing_status":
       return { ...pricing } as T;
+    case "get_budget_state": {
+      const usage = mockBudgetUsage();
+      return [{ budgets: structuredClone(mockBudgets), notices: structuredClone(mockBudgetNotices) }, usage] as T;
+    }
+    case "save_budgets": {
+      const nextBudgets = args?.budgets as Budget[];
+      for (const budget of nextBudgets) {
+        const previous = mockBudgets.find((item) => item.id === budget.id);
+        const changed = previous ? previous.agent !== budget.agent || previous.period !== budget.period
+          || previous.metric !== budget.metric || previous.limit !== budget.limit : mockBudgetRevisions.has(budget.id);
+        mockBudgetRevisions.set(budget.id, (mockBudgetRevisions.get(budget.id) ?? 0) + (changed ? 1 : 0));
+      }
+      mockBudgets = structuredClone(nextBudgets);
+      return undefined as T;
+    }
+    case "mark_budget_notices_read":
+      mockBudgetNotices = mockBudgetNotices.map((notice) => ({ ...notice, read: true }));
+      return undefined as T;
+    case "get_price_rules":
+      return structuredClone(mockPriceRules) as T;
+    case "preview_price_rules":
+      return { affectedRequests: 0, previousCost: 0, calculatedCost: 0 } as T;
+    case "save_price_rules":
+      mockPriceRules = structuredClone(args?.rules as PriceRule[]);
+      return { affectedRequests: 0, previousCost: 0, calculatedCost: 0 } as T;
     case "refresh_pricing":
       // Slow like the real network fetch, so the spinner is visible.
       pricing = { ...pricing, refreshing: true };

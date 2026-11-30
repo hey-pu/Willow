@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value};
 
+use crate::pricing_rules::{self, PriceRule, RulePricing};
+
 /// Embedded LiteLLM pricing snapshot (filtered to coding-agent models and
 /// pricing fields), same data source as ccusage:
 /// BerriAI/litellm model_prices_and_context_window.json
@@ -41,6 +43,17 @@ pub struct Rates {
 }
 
 impl Rates {
+    fn published_over(self, base: Rates) -> Rates {
+        let inherited_cache = if self.input.is_some() { Rates::default() } else { base };
+        Rates {
+            input: self.input.or(base.input),
+            output: self.output.or(base.output),
+            cache_write_5m: self.cache_write_5m.or(inherited_cache.cache_write_5m),
+            cache_write_1h: self.cache_write_1h.or(inherited_cache.cache_write_1h),
+            cache_read: self.cache_read.or(inherited_cache.cache_read),
+        }
+    }
+
     fn scaled(mut self, mult: f64) -> Self {
         for rate in [
             &mut self.input,
@@ -123,6 +136,20 @@ pub struct ModelPricing {
 }
 
 impl ModelPricing {
+    pub fn published_rates(&self, prompt_tokens: u64) -> Rates {
+        let mut rates = self.base;
+        if self.tier_threshold > 0 && prompt_tokens > self.tier_threshold {
+            rates = self.above.published_over(rates);
+        }
+        for tier in self.additional_tiers.as_deref().unwrap_or_default() {
+            if prompt_tokens <= tier.threshold {
+                break;
+            }
+            rates = tier.rates.published_over(rates);
+        }
+        rates
+    }
+
     /// Effective rates for a request with `prompt_tokens` of prompt.
     /// Unpublished cache rates default to the Anthropic-style ratios
     /// ccusage uses: 5m write 1.25x input, 1h write 2x, read 0.1x.
@@ -478,6 +505,7 @@ fn provider_rank(key: &str) -> u8 {
     }
 }
 
+#[derive(Clone)]
 struct Entry {
     key: String,
     canon: String,
@@ -485,13 +513,15 @@ struct Entry {
     pricing: ModelPricing,
 }
 
+#[derive(Clone)]
 pub struct PricingMap {
     entries: Vec<Entry>,
     by_key: HashMap<String, usize>,
     /// When the online LiteLLM cache was fetched (file mtime), if loaded.
     pub fetched_at_ms: Option<i64>,
     fingerprint: u64,
-    memo: Mutex<HashMap<String, Option<ModelPricing>>>,
+    memo: Arc<Mutex<HashMap<String, Option<ModelPricing>>>>,
+    rules: Vec<PriceRule>,
 }
 
 impl PricingMap {
@@ -514,6 +544,10 @@ impl PricingMap {
                 }
             }
         }
+        Self::from_catalog(raw, fetched_at_ms)
+    }
+
+    fn from_catalog(mut raw: HashMap<String, ModelPricing>, fetched_at_ms: Option<i64>) -> Self {
         for (model, pricing) in BUILTIN_PRICING {
             raw.entry((*model).to_string()).or_insert_with(|| pricing.clone());
         }
@@ -550,8 +584,30 @@ impl PricingMap {
             by_key,
             fetched_at_ms,
             fingerprint: h.finish(),
-            memo: Mutex::new(HashMap::new()),
+            memo: Arc::new(Mutex::new(HashMap::new())),
+            rules: Vec::new(),
         }
+    }
+
+    pub fn with_rules(mut self, mut rules: Vec<PriceRule>) -> Result<Self, String> {
+        pricing_rules::validate(&rules)?;
+        for rule in &rules {
+            if let RulePricing::Alias { target_model } = &rule.pricing {
+                if self
+                    .resolve_base_at(target_model, rule.effective_from_ms)
+                    .is_none()
+                {
+                    return Err(format!("Unknown alias target model: {target_model}"));
+                }
+            }
+        }
+        rules.sort_by(|left, right| left.id.cmp(&right.id));
+        self.rules = rules;
+        Ok(self)
+    }
+
+    pub fn rules(&self) -> &[PriceRule] {
+        &self.rules
     }
 
     pub fn model_count(&self) -> usize {
@@ -561,28 +617,48 @@ impl PricingMap {
     /// Changes whenever any rate or rule changes; stored costs are
     /// re-priced when it differs from the one they were computed with.
     pub fn fingerprint(&self) -> String {
-        format!("{:016x}", self.fingerprint)
+        if self.rules.is_empty() {
+            return format!("{:016x}", self.fingerprint);
+        }
+        let mut hash = DefaultHasher::new();
+        self.fingerprint.hash(&mut hash);
+        serde_json::to_string(&self.rules)
+            .expect("validated price rules are serializable")
+            .hash(&mut hash);
+        format!("{:016x}", hash.finish())
     }
 
     /// Fetch the latest LiteLLM pricing (with mirror fallback) and write
     /// the relevant subset to the cache dir. Returns the model count.
     pub fn refresh_online(cache_dir: &Path) -> Result<usize, String> {
+        Self::refresh_online_with_rules(cache_dir, &[])
+    }
+
+    pub fn refresh_online_with_rules(cache_dir: &Path, rules: &[PriceRule]) -> Result<usize, String> {
         let mut errors = Vec::new();
         for url in PRICING_URLS {
             match fetch_relevant(url) {
-                Ok(subset) => {
-                    let count = subset.len();
-                    std::fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
-                    let tmp = cache_dir.join(format!("{CACHE_FILE}.tmp"));
-                    std::fs::write(&tmp, serde_json::to_string(&subset).map_err(|e| e.to_string())?)
-                        .map_err(|e| e.to_string())?;
-                    std::fs::rename(&tmp, cache_dir.join(CACHE_FILE)).map_err(|e| e.to_string())?;
-                    return Ok(count);
-                }
+                Ok(subset) => return Self::store_online(cache_dir, &subset, rules),
                 Err(e) => errors.push(format!("{url}: {e}")),
             }
         }
         Err(errors.join("; "))
+    }
+
+    fn store_online(
+        cache_dir: &Path,
+        subset: &Map<String, Value>,
+        rules: &[PriceRule],
+    ) -> Result<usize, String> {
+        let text = serde_json::to_string(subset).map_err(|error| error.to_string())?;
+        let mut raw = parse_litellm(EMBEDDED_PRICING);
+        raw.extend(parse_litellm(&text));
+        Self::from_catalog(raw, None).with_rules(rules.to_vec())?;
+        std::fs::create_dir_all(cache_dir).map_err(|error| error.to_string())?;
+        let temporary = cache_dir.join(format!("{CACHE_FILE}.tmp"));
+        std::fs::write(&temporary, text).map_err(|error| error.to_string())?;
+        std::fs::rename(temporary, cache_dir.join(CACHE_FILE)).map_err(|error| error.to_string())?;
+        Ok(subset.len())
     }
 
     /// Whether any price is known for `model` (fast suffix ignored).
@@ -602,6 +678,20 @@ impl PricingMap {
     /// Pricing in effect for usage of `model` at `ts_ms`: dated list-price
     /// eras and time-of-day discounts applied on top of [`resolve`].
     pub fn resolve_at(&self, model: &str, ts_ms: i64) -> Option<ModelPricing> {
+        self.resolve_for("", model, ts_ms)
+    }
+
+    pub fn resolve_for(&self, agent: &str, model: &str, ts_ms: i64) -> Option<ModelPricing> {
+        if let Some(rule) = pricing_rules::select(&self.rules, agent, model, ts_ms) {
+            return match &rule.pricing {
+                RulePricing::Alias { target_model } => self.resolve_base_at(target_model, ts_ms),
+                custom => custom.custom_pricing(),
+            };
+        }
+        self.resolve_base_at(model, ts_ms)
+    }
+
+    fn resolve_base_at(&self, model: &str, ts_ms: i64) -> Option<ModelPricing> {
         let (base, fast) = split_fast(model);
         let canon = canonical(base);
         let p = era_pricing(&canon, ts_ms).or_else(|| self.find(base))?;
@@ -840,6 +930,30 @@ fn contains_at_boundary(haystack: &str, needle: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn online_refresh_validates_aliases_before_replacing_the_cache() {
+        let dir = crate::adapters::util::test_dir("alias-cache-refresh");
+        let initial = serde_json::json!({
+            "qa-isolated-model-9031": {
+                "input_cost_per_token": 0.000004,
+                "output_cost_per_token": 0.000010
+            }
+        }).as_object().unwrap().clone();
+        PricingMap::store_online(&dir, &initial, &[]).unwrap();
+        let rules = vec![PriceRule {
+            id: "private-alias".into(),
+            model: "qa-private-alias".into(),
+            agent: None,
+            effective_from_ms: 0,
+            pricing: RulePricing::Alias { target_model: "qa-isolated-model-9031".into() },
+        }];
+        PricingMap::load(Some(dir.clone())).with_rules(rules.clone()).unwrap();
+        let before = std::fs::read(dir.join(CACHE_FILE)).unwrap();
+        assert!(PricingMap::store_online(&dir, &Map::new(), &rules).is_err());
+        assert_eq!(std::fs::read(dir.join(CACHE_FILE)).unwrap(), before);
+        PricingMap::load(Some(dir)).with_rules(rules).unwrap();
+    }
 
     fn ts(s: &str) -> i64 {
         chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp_millis()

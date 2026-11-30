@@ -40,9 +40,9 @@ struct RawInfo {
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, PartialEq, Eq)]
 struct RawTokenUsage {
     #[serde(default)]
-    input_tokens: u64,
+    input_tokens: Option<u64>,
     #[serde(default)]
-    cached_input_tokens: u64,
+    cached_input_tokens: Option<u64>,
     #[serde(default)]
     output_tokens: u64,
     #[serde(default)]
@@ -95,9 +95,13 @@ pub fn data_dirs() -> Vec<PathBuf> {
 }
 
 pub fn collect_files() -> Vec<PathBuf> {
+    collect_files_in(&data_dirs())
+}
+
+pub fn collect_files_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for dir in data_dirs() {
-        collect_jsonl(&dir, &mut files);
+    for dir in dirs {
+        collect_jsonl(dir, &mut files);
     }
     files
 }
@@ -156,6 +160,8 @@ struct ParseState {
     model: Option<String>,
     /// Last cumulative totals seen.
     previous_totals: Option<RawTokenUsage>,
+    #[serde(default)]
+    previous_cache_usage_known: bool,
     /// Project name from the session's working directory.
     project: Option<String>,
 }
@@ -236,12 +242,20 @@ fn parse_line(line: &str, st: &mut ParseState, session_id: &str, fast: bool) -> 
     let usage = info
         .last_token_usage
         .or_else(|| totals.map(|t| subtract_usage(&t, st.previous_totals.as_ref())));
+    let cache_usage_known = usage.is_some_and(|u| u.input_tokens.is_some() && u.cached_input_tokens.is_some())
+        && (info.last_token_usage.is_some()
+            || st.previous_totals.is_none()
+            || st.previous_cache_usage_known);
     if totals.is_some() {
         st.previous_totals = totals;
+        st.previous_cache_usage_known = totals.is_some_and(|u| u.input_tokens.is_some() && u.cached_input_tokens.is_some());
     }
     let usage = usage?;
-    if usage.input_tokens == 0
-        && usage.cached_input_tokens == 0
+    let input_tokens = super::util::clamp_tokens(usage.input_tokens.unwrap_or_default());
+    let cached_input_tokens = super::util::clamp_tokens(usage.cached_input_tokens.unwrap_or_default());
+    let output_tokens = super::util::clamp_tokens(usage.output_tokens);
+    if input_tokens == 0
+        && cached_input_tokens == 0
         && usage.output_tokens == 0
         && usage.reasoning_output_tokens == 0
     {
@@ -251,13 +265,13 @@ fn parse_line(line: &str, st: &mut ParseState, session_id: &str, fast: bool) -> 
     let mut model = st.model.clone().unwrap_or_else(|| "gpt-5".to_string());
     // Codex reports input inclusive of cached reads; the billable
     // fresh input is input - cached (ccusage non_cached_input_tokens).
-    let cached = usage.cached_input_tokens.min(usage.input_tokens);
-    let fresh_input = usage.input_tokens - cached;
+    let cached = cached_input_tokens.min(input_tokens);
+    let fresh_input = input_tokens - cached;
     // Content-based dedup key: identical events in different session
     // files (e.g. resumed sessions) count once.
     let dedup_key = format!(
         "codex:v2:{}:{}:{}:{}:{}:{}",
-        ts, model, usage.input_tokens, cached, usage.output_tokens, usage.reasoning_output_tokens
+        ts, model, input_tokens, cached, usage.output_tokens, usage.reasoning_output_tokens
     );
     if fast {
         model.push_str("-fast");
@@ -270,10 +284,12 @@ fn parse_line(line: &str, st: &mut ParseState, session_id: &str, fast: bool) -> 
         timestamp_ms: ts,
         model,
         input_tokens: fresh_input,
-        output_tokens: usage.output_tokens,
+        output_tokens,
         cache_creation_5m: 0,
         cache_creation_1h: 0,
         cache_read_tokens: cached,
+        cache_usage_known: cache_usage_known && cached_input_tokens <= input_tokens,
+        cache_write_tier_known: true,
         cost_usd: None,
         dedup_key: Some(dedup_key),
     })
@@ -284,10 +300,8 @@ fn parse_line(line: &str, st: &mut ParseState, session_id: &str, fast: bool) -> 
 fn subtract_usage(total: &RawTokenUsage, previous: Option<&RawTokenUsage>) -> RawTokenUsage {
     let Some(prev) = previous else { return *total };
     RawTokenUsage {
-        input_tokens: total.input_tokens.saturating_sub(prev.input_tokens),
-        cached_input_tokens: total
-            .cached_input_tokens
-            .saturating_sub(prev.cached_input_tokens),
+        input_tokens: total.input_tokens.map(|n| n.saturating_sub(prev.input_tokens.unwrap_or_default())),
+        cached_input_tokens: total.cached_input_tokens.map(|n| n.saturating_sub(prev.cached_input_tokens.unwrap_or_default())),
         output_tokens: total.output_tokens.saturating_sub(prev.output_tokens),
         reasoning_output_tokens: total
             .reasoning_output_tokens

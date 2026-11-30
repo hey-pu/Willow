@@ -86,6 +86,20 @@ pub fn collect_files() -> Vec<PathBuf> {
     files
 }
 
+pub fn collect_files_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for dir in dirs {
+        if dir.file_name().is_some_and(|name| name == SESSION_STATE_DIR) {
+            files.extend(session_state_files(dir));
+        } else {
+            util::collect_with_ext(dir, &["jsonl"], &mut files);
+        }
+    }
+    files.sort();
+    files.dedup();
+    files
+}
+
 /// `session-state/<session-id>/events.jsonl`, one level deep only, never
 /// through symlinked session directories (ccusage `paths`).
 fn session_state_files(dir: &Path) -> Vec<PathBuf> {
@@ -144,8 +158,6 @@ fn number_value(v: Option<&Value>) -> Option<u64> {
     }
 }
 
-/// A token count, clamped like every other adapter's (`util::MAX_TOKENS`)
-/// so summing the parts cannot overflow.
 fn token_value(v: Option<&Value>) -> Option<u64> {
     number_value(v).map(util::clamp_tokens)
 }
@@ -168,6 +180,7 @@ struct Shutdown {
     output: u64,
     cache_read: u64,
     cache_write: u64,
+    cache_usage_known: bool,
     requests: Option<u64>,
     dedup_key: String,
 }
@@ -230,6 +243,8 @@ fn read_shutdowns(path: &Path, session_id: &str) -> ParseResult<Vec<Shutdown>> {
                 output,
                 cache_read,
                 cache_write,
+                cache_usage_known: usage.is_some_and(|u|
+                    ["inputTokens", "cacheReadTokens", "cacheWriteTokens"].iter().all(|key| token_value(u.get(*key)).is_some())),
                 requests,
                 dedup_key,
             });
@@ -278,6 +293,7 @@ fn reconcile_shutdowns(snapshots: Vec<Shutdown>) -> Vec<Shutdown> {
                     output: delta(cur.output, base.output),
                     cache_read: delta(cur.cache_read, base.cache_read),
                     cache_write: delta(cur.cache_write, base.cache_write),
+                    cache_usage_known: cur.cache_usage_known && base.cache_usage_known,
                     ..cur.clone()
                 },
             };
@@ -342,6 +358,8 @@ pub(crate) fn parse_session_state_file(path: &Path) -> ParseResult<(Vec<UsageRec
             cache_creation_5m: s.cache_write,
             cache_creation_1h: 0,
             cache_read_tokens: s.cache_read,
+            cache_usage_known: s.cache_usage_known,
+            cache_write_tier_known: false,
             cost_usd: None,
             dedup_key: Some(s.dedup_key),
         })
@@ -433,6 +451,7 @@ struct Candidate {
     input: u64,
     output: u64,
     cache_read: u64,
+    cache_usage_known: bool,
     cache_creation: u64,
 }
 
@@ -627,6 +646,8 @@ pub(crate) fn parse_otel_file(path: &Path, state_root: Option<&Path>) -> ParseRe
             input,
             output,
             cache_read,
+            cache_usage_known: ["gen_ai.usage.input_tokens", "gen_ai.usage.cache_read_input_tokens", "gen_ai.usage.cache_write_input_tokens"]
+                .iter().all(|key| token_value(attrs.get(*key)).is_some()),
             cache_creation,
         });
     })?;
@@ -725,6 +746,8 @@ pub(crate) fn parse_otel_file(path: &Path, state_root: Option<&Path>) -> ParseRe
             cache_creation_5m: c.cache_creation,
             cache_creation_1h: 0,
             cache_read_tokens: c.cache_read,
+            cache_usage_known: c.cache_usage_known,
+            cache_write_tier_known: false,
             cost_usd: None,
             dedup_key: Some(dedup_key),
         });

@@ -52,12 +52,16 @@ pub fn data_dirs() -> Vec<PathBuf> {
 }
 
 pub fn collect_files() -> Vec<PathBuf> {
+    collect_files_in(&data_dirs())
+}
+
+pub fn collect_files_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for dir in data_dirs() {
-        files.extend(agent_databases(&dir));
+    for dir in dirs {
+        files.extend(agent_databases(dir));
         let mut sessions = Vec::new();
         util::walk_files(
-            &dir,
+            dir,
             &|p| {
                 p.file_name()
                     .and_then(|n| n.to_str())
@@ -187,6 +191,8 @@ fn record_from_event(
         cache_creation_5m: cache_write,
         cache_creation_1h: 0,
         cache_read_tokens: cache_read,
+        cache_usage_known: ["input", "cacheRead", "cacheWrite"].iter().all(|key| usage.get(*key).and_then(Value::as_u64).is_some()),
+        cache_write_tier_known: false,
         cost_usd: cost,
         dedup_key: Some(dedup_key),
     })

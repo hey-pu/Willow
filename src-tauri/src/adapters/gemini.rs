@@ -21,9 +21,13 @@ pub fn data_dirs() -> Vec<PathBuf> {
 }
 
 pub fn collect_files() -> Vec<PathBuf> {
+    collect_files_in(&data_dirs())
+}
+
+pub fn collect_files_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for dir in data_dirs() {
-        util::collect_with_ext(&dir, &["json", "jsonl"], &mut files);
+    for dir in dirs {
+        util::collect_with_ext(dir, &["json", "jsonl"], &mut files);
     }
     files.sort();
     files.dedup();
@@ -38,6 +42,7 @@ struct Tokens {
     thoughts: u64,
     tool: u64,
     total: u64,
+    cache_usage_known: bool,
 }
 
 impl Tokens {
@@ -63,6 +68,8 @@ fn parse_tokens(v: &Value) -> Option<Tokens> {
         thoughts: pick(&["thoughts", "reasoning", "thoughts_tokens", "reasoning_tokens"]),
         tool: pick(&["tool", "tool_tokens"]),
         total: pick(&["total", "total_tokens"]),
+        cache_usage_known: ["input", "prompt", "input_tokens", "prompt_tokens"].iter().any(|key| obj.get(*key).and_then(Value::as_u64).is_some())
+            && ["cached", "cached_tokens"].iter().any(|key| obj.get(*key).and_then(Value::as_u64).is_some()),
     };
     (!t.is_zero()).then_some(t)
 }
@@ -130,6 +137,8 @@ fn build_record(
         cache_creation_5m: 0,
         cache_creation_1h: 0,
         cache_read_tokens: cache_read,
+        cache_usage_known: t.cache_usage_known && (always_subtract_cache || t.cached == 0 || t.total == t.input + t.output + t.thoughts + t.tool || t.total == t.input + t.output + t.thoughts + t.tool + t.cached),
+        cache_write_tier_known: false,
         cost_usd: None,
         dedup_key: Some(dedup_key),
     })

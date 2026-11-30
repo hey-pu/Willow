@@ -101,6 +101,75 @@ html.quick-panel-opaque body {
   background: var(--background);
 }
 
+html.quick-panel-opaque .quick-panel-surface {
+  border-width: 0;
+  border-radius: 0;
+}
+
+.distribution-chart {
+  min-width: 0;
+  container-type: inline-size;
+}
+
+.distribution-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+}
+
+.distribution-plot {
+  min-width: 0;
+  height: 200px;
+}
+
+.distribution-legend {
+  min-width: 0;
+  max-height: 160px;
+  overflow-y: auto;
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+@container (min-width: 24rem) {
+  .distribution-layout {
+    grid-template-columns: 200px minmax(0, 1fr);
+  }
+
+  .distribution-plot {
+    height: 260px;
+  }
+
+  .distribution-legend {
+    max-height: 260px;
+  }
+}
+
+.trend-legend {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px 16px;
+  max-height: 80px;
+  overflow-y: auto;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.trend-legend > li {
+  max-width: min(100%, 14rem);
+}
+
+.distribution-legend:focus-visible,
+.trend-legend:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
 /* Notch companion window: fully transparent stage, the black bar draws
    itself (NotchBar.tsx). Scrolling would break the fusion illusion. */
 html.notch-window,
@@ -164,9 +233,9 @@ html.usage-widget-window body {
   display: grid;
   flex: 1;
   min-width: 0;
-  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   margin: 5px 5px 5px 0;
   padding-inline: 7px 10px;
   border-radius: 19px;
@@ -193,6 +262,8 @@ html.usage-widget-window body {
 
 .willow-widget-value,
 .willow-widget-cost,
+.willow-widget-rate,
+.willow-widget-ball-rate,
 .willow-widget-ball-value {
   overflow: hidden;
   font-family: Bahnschrift, var(--font-sans);
@@ -202,16 +273,39 @@ html.usage-widget-window body {
   text-overflow: ellipsis;
 }
 
+.willow-widget-metrics {
+  display: grid;
+  min-width: 0;
+  gap: 1px;
+}
+
+.willow-widget-total,
+.willow-widget-secondary {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  line-height: 16px;
+}
+
+.willow-widget-today {
+  flex-shrink: 0;
+}
+
 .willow-widget-value {
-  font-size: 17px;
+  font-size: 16px;
+}
+
+.willow-widget-rate {
+  color: var(--widget-muted);
+  font-size: 11px;
 }
 
 .willow-widget-cost {
-  max-width: 62px;
-  border-inline-start: 1px solid #b3c3b32b;
-  padding-inline-start: 8px;
+  flex-shrink: 0;
   color: var(--widget-gold);
-  font-size: 12px;
+  font-size: 11px;
 }
 
 .willow-widget-alert {
@@ -272,6 +366,38 @@ html.usage-widget-window body {
   font-size: 10px;
   font-weight: 500;
   letter-spacing: 0;
+}
+
+.willow-widget-ball[data-active="true"] {
+  grid-template-rows: 1fr;
+}
+
+.willow-widget-ball-live {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  margin: 10px 6px;
+}
+
+.willow-widget-ball-live .willow-widget-ball-value {
+  font-size: 17px;
+  line-height: 21px;
+}
+
+.willow-widget-ball-live .willow-widget-ball-value[data-long="true"] {
+  font-size: 14px;
+}
+
+.willow-widget-ball-rate {
+  max-width: 100%;
+  color: var(--widget-muted);
+  font-size: 9px;
+  line-height: 13px;
+  letter-spacing: -0.025em;
 }
 
 .willow-widget-ball-alert {

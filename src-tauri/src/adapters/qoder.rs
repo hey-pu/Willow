@@ -51,6 +51,20 @@ pub fn ide_collect_files() -> Vec<PathBuf> {
     database_paths("Qoder")
 }
 
+pub fn ide_collect_files_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    dirs.iter().map(|dir| dir.join("local.db")).filter(|path| path.is_file()).collect()
+}
+
+pub fn cn_collect_files_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files = ide_collect_files_in(dirs);
+    for dir in dirs {
+        util::collect_with_ext(dir, &["jsonl"], &mut files);
+    }
+    files.sort();
+    files.dedup();
+    files
+}
+
 pub fn cn_collect_files() -> Vec<PathBuf> {
     let mut paths = database_paths("QoderCN");
     paths.extend(util::env_dirs("QODERCN_CONFIG_DIR", ".qoder-cn").into_iter().map(|p| p.join("projects"))
@@ -90,7 +104,7 @@ fn valid_row(usage: &Value) -> bool {
         .iter().any(|k| usage.get(*k).is_some_and(|v| util::as_u64(v) > 0))
 }
 
-fn record(agent: &str, project: String, session: String, request: &str, ts: i64, model: &str, input: u64, output: u64, cached: u64, cache_write: u64) -> Option<UsageRecord> {
+fn record(agent: &str, project: String, session: String, request: &str, ts: i64, model: &str, input: u64, output: u64, cached: u64, cache_write: u64, cache_usage_known: bool) -> Option<UsageRecord> {
     if request.trim().is_empty() || input == 0 && output == 0 && cached == 0 && cache_write == 0 {
         return None;
     }
@@ -106,6 +120,8 @@ fn record(agent: &str, project: String, session: String, request: &str, ts: i64,
         cache_creation_5m: cache_write,
         cache_creation_1h: 0,
         cache_read_tokens: cached.min(input),
+        cache_usage_known,
+        cache_write_tier_known: false,
         cost_usd: None,
         dedup_key: Some(format!("{agent}:{request}")),
     })
@@ -128,7 +144,10 @@ fn parse_sqlite(path: &Path, agent: &str) -> ParseResult<Vec<UsageRecord>> {
         let model = util::get_str(&model, &["model_key"]).unwrap_or("qoder-auto");
         if let Some(rec) = record(agent, project.or(project_uri).filter(|s| !s.is_empty()).unwrap_or_else(|| "Qoder".into()), session, &request, util::smart_unit_ms(ts), model,
             lenient_u64(&usage, &["prompt_tokens", "input_tokens"]), lenient_u64(&usage, &["completion_tokens", "output_tokens"]),
-            lenient_u64(&usage, &["cached_tokens", "cache_read_input_tokens"]), util::get_u64(&usage, "cache_creation_input_tokens")) {
+            lenient_u64(&usage, &["cached_tokens", "cache_read_input_tokens"]), util::get_u64(&usage, "cache_creation_input_tokens"),
+            ["prompt_tokens", "input_tokens"].iter().any(|key| usage.get(*key).and_then(Value::as_u64).is_some())
+                && ["cached_tokens", "cache_read_input_tokens"].iter().any(|key| usage.get(*key).and_then(Value::as_u64).is_some())
+                && usage.get("cache_creation_input_tokens").and_then(Value::as_u64).is_some()) {
             records.push(rec);
         }
     }
@@ -152,7 +171,8 @@ fn parse_cn_jsonl(path: &Path) -> ParseResult<Vec<UsageRecord>> {
         let session = util::get_str(&row, &["sessionId", "session_id"]).unwrap_or(request);
         if let Some(item) = record(CN_AGENT, project.to_string(), session.to_string(), request, ts, model,
             util::get_u64(usage,"input_tokens"), util::get_u64(usage,"output_tokens"),
-            util::get_u64(usage,"cache_read_input_tokens"), util::get_u64(usage,"cache_creation_input_tokens")) { out.push(item); }
+            util::get_u64(usage,"cache_read_input_tokens"), util::get_u64(usage,"cache_creation_input_tokens"),
+            ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].iter().all(|key| usage.get(*key).and_then(Value::as_u64).is_some())) { out.push(item); }
     }
     Ok(out)
 }

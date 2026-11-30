@@ -1,3 +1,4 @@
+import { PrimaryMetricProvider } from "./lib/primaryMetric";
 import { TokenUnitProvider } from "./lib/tokenUnits";
 import React from "react";
 import ReactDOM from "react-dom/client";
@@ -66,11 +67,13 @@ async function start() {
   <React.StrictMode>
     <ThemeProvider>
       <I18nProvider>
+        <PrimaryMetricProvider>
         <TokenUnitProvider>
         <SubscriptionsProvider>
           {isNotchBar ? <NotchBar /> : isQuickPanel ? <QuickPanel /> : isUsageWidget ? <UsageWidget /> : <App />}
         </SubscriptionsProvider>
         </TokenUnitProvider>
+        </PrimaryMetricProvider>
       </I18nProvider>
     </ThemeProvider>
   </React.StrictMode>,

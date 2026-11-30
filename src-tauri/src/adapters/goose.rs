@@ -43,6 +43,10 @@ pub fn collect_files() -> Vec<PathBuf> {
     db_candidates()
 }
 
+pub fn collect_files_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    dirs.iter().map(|dir| dir.join("sessions.db")).filter(|path| path.is_file()).collect()
+}
+
 /// `created_at` may be an integer (s or ms), RFC3339, or a bare
 /// "YYYY-MM-DD[ HH:MM:SS]" string.
 fn parse_created_at(raw: &rusqlite::types::Value) -> Option<i64> {
@@ -152,6 +156,8 @@ pub fn parse_file(path: &Path) -> ParseResult<Vec<UsageRecord>> {
             cache_creation_5m: 0,
             cache_creation_1h: 0,
             cache_read_tokens: 0,
+            cache_usage_known: false,
+            cache_write_tier_known: false,
             cost_usd: None,
             dedup_key: Some(format!("goose:{id}")),
         });
