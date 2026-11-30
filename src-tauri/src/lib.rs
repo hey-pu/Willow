@@ -1538,6 +1538,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         state: Some(WindowEffectState::Active),
         radius: Some(16.0),
         color: None,
+        interactive: false,
     });
     quick.build()?;
 
