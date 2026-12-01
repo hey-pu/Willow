@@ -33,22 +33,15 @@ export function UsageWidget() {
   const compactNumber = compactUnit ? compact.slice(0, -1) : compact;
   const cost = stats ? formatCost(stats.todayCost) : "—";
   const active = rate.status === "ready" && rate.totalTokens !== null && rate.totalTokens > 0;
-  const rateValue = rate.status === "ready" && rate.tokensPerSecond !== null
-    ? `${formatWidgetTokenRate(rate.tokensPerSecond)} Token/s`
-    : t(rate.status === "error" ? "liveTokens.unavailable" : "liveTokens.loading");
   const generationRateValue = rate.status === "ready" && rate.generationTokensPerSecond !== null
     ? `${formatWidgetTokenRate(rate.generationTokensPerSecond)} Token/s`
     : t(rate.status === "error" ? "liveTokens.unavailable" : "liveTokens.loading");
-  const widgetRateLabel = rate.generationTotalTokens && rate.generationTotalTokens > 0
-    ? t("liveTokens.generationLabel")
-    : t("liveTokens.label");
-  const widgetRateValue = rate.generationTotalTokens && rate.generationTotalTokens > 0
-    ? generationRateValue
-    : rateValue;
+  const widgetRateLabel = t("liveTokens.generationLabel");
+  const widgetRateValue = generationRateValue;
   const todaySummary = stats
     ? `${t("quick.todayTokens")}: ${formatNumber(stats.todayTokens)}, ${t("quick.todayCost")}: ${cost}`
     : t("quick.todayTokens");
-  const summary = `${todaySummary}. ${widgetRateLabel}: ${widgetRateValue}. ${t("liveTokens.generationLabel")}: ${generationRateValue}`;
+  const summary = `${todaySummary}. ${widgetRateLabel}: ${widgetRateValue}`;
   const detailLabel = `${t("widget.open")}. ${summary}`;
   const failure = openFailed ? t("widget.openFailed") : error ? t("common.loadFailed")
     : rate.status === "error" ? `${t("liveTokens.generationLabel")}: ${t("liveTokens.unavailable")}` : null;
