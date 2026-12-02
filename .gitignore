@@ -27,6 +27,9 @@ dist-ssr
 # Test coverage
 coverage
 
+# Local-only docs
+docs/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
